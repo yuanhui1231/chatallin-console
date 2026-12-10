@@ -51,6 +51,64 @@ it("shows extension unavailability instead of an empty successful directory", as
   expect(screen.queryByRole("button", { name: "新增供应商" })).toBeNull();
 });
 
+it("paginates older unknown attempts separately and reconciles only with terminal evidence", async () => {
+  const first = { attempt_id: "a".repeat(32), request_id: "old-request", key_id: "key", logical_model_id: "old-model", upstream_model_id: "example", started_at: "2026-01-01T00:00:00Z", failure_code: "cancelled", failure_scope: null };
+  const last = { ...first, attempt_id: "b".repeat(32), request_id: "later-request" };
+  let reconciled = false;
+  let unavailable = true;
+  const fetchMock = vi.fn(async (path: string, _options?: RequestInit) => {
+    if (path.endsWith("/catalog")) return response(catalog);
+    if (path.endsWith("/endpoint-profiles")) return response({ profiles: [] });
+    if (path.endsWith("/attempts")) return response({ attempts: [] });
+    if (path.includes("/attempts/unknown?")) {
+      const after = new URL(path, "http://localhost").searchParams.get("after");
+      if (unavailable) return response({}, 503);
+      return response(after || reconciled ? { attempts: [last], next_cursor: null } : { attempts: [first], next_cursor: first.attempt_id });
+    }
+    if (path.endsWith(`/attempts/${first.attempt_id}/reconcile`)) {
+      reconciled = true;
+      return response({ released: true });
+    }
+    return response({}, 404);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  const user = userEvent.setup();
+  render(<ModelRoutingPage/>);
+  await user.click(await screen.findByRole("tab", { name: "路由状态" }));
+  expect(screen.queryByText(/old-request/)).toBeNull();
+  const tab = screen.getByRole("tab", { name: "待核销" });
+  await user.click(tab);
+  expect(await screen.findByRole("alert")).toBeTruthy();
+  expect(screen.queryByText("没有待核销的尝试。")).toBeNull();
+  unavailable = false;
+  await user.click(screen.getByRole("button", { name: "重试本页" }));
+  expect(await screen.findByText(/old-request/)).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "下一页" }));
+  expect(await screen.findByText(/later-request/)).toBeTruthy();
+  expect(screen.queryByText(/old-request/)).toBeNull();
+  await user.click(screen.getByRole("button", { name: "上一页" }));
+  expect(await screen.findByText(/old-request/)).toBeTruthy();
+  const opener = screen.getByRole("button", { name: "凭证核销" });
+  await user.click(opener);
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(document.activeElement).toBe(opener));
+  await user.keyboard("{Enter}");
+  const dialog = within(screen.getByRole("dialog"));
+  const submit = dialog.getByRole("button", { name: "确认核销" });
+  const digest = "f".repeat(64);
+  await user.type(dialog.getByRole("textbox", { name: "证据 SHA-256" }), digest);
+  await user.click(submit);
+  expect(fetchMock.mock.calls.filter(([, options]) => options?.method === "POST")).toHaveLength(0);
+  await user.click(dialog.getByRole("checkbox", { name: "已确认上游执行终止" }));
+  await user.click(submit);
+  await waitFor(() => expect(document.activeElement).toBe(tab));
+  expect(await screen.findByText(/later-request/)).toBeTruthy();
+  expect(screen.queryByText(/old-request/)).toBeNull();
+  const writes = fetchMock.mock.calls.filter(([, options]) => options?.method === "POST");
+  expect(writes).toHaveLength(1);
+  expect(JSON.parse(String(writes[0]?.[1]?.body))).toEqual({ receipt_sha256: digest, upstream_termination_confirmed: true });
+});
+
 it("requires a fresh edit after a revision conflict and never replays the write", async () => {
   const initial = { id: "model", revision: 1, name: "Original routing model", enabled: true, published: true };
   let current = initial;

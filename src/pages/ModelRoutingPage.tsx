@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent, type MouseEvent, type ReactNode } from "react";
 import { Badge, Button, Checkbox, Dialog, DialogContent, Field, Input, SearchInput, Select, SelectContent, SelectItem, SelectTrigger, SelectValue, Table, Tabs, TabsContent, TabsList, TabsTrigger } from "../components/ui";
 import { LegacyMigrationPanel, type MigrationPreview, type RollbackCheck } from "./LegacyMigrationPanel";
+import { UnknownAttemptsPanel, type UnknownAttempt, type UnknownAttemptPage } from "./UnknownAttemptsPanel";
 
 type RecordBase = { id: string; revision: number; enabled: boolean };
 type Provider = RecordBase & { name: string; protocol: string; key_count: number; endpoint_profile: string | null; configured: boolean };
@@ -8,7 +9,7 @@ type Key = RecordBase & { provider_id: string; name: string; masked_secret: stri
 type Model = RecordBase & { name: string; published: boolean; legacy_name?: string | null; default_binding_id?: string | null };
 type ContextBudget = { window_tokens: number; overhead_tokens: number };
 type Binding = RecordBase & { key_id: string; logical_model_id: string; upstream_model_id: string; display_name: string; validation_state: string; capabilities: string[]; output_ceiling?: number | null; context_budget?: ContextBudget | null; priority?: number; weight?: number; parameters: { temperature?: number; max_tokens?: number } };
-type Attempt = { attempt_id: string; request_id: string; key_id: string; logical_model_id: string; upstream_model_id: string; started_at: string; state: string; failure_code: string | null; failure_scope?: string | null; is_retry: number };
+type Attempt = UnknownAttempt & { state: string; is_retry: number };
 type Catalog = { providers: Provider[]; keys: Key[]; logical_models: Model[]; bindings: Binding[] };
 type Resource = "providers" | "keys" | "models" | "bindings";
 type Item = Provider | Key | Model | Binding;
@@ -18,20 +19,22 @@ type DialogFailure = { message: string; conflict?: boolean };
 const labels: Record<Resource, string> = { providers: "供应商", keys: "API Key", models: "逻辑模型", bindings: "模型绑定" };
 const statusLabels: Record<string, string> = { verified: "验证成功", unverified: "未验证", failed: "验证失败", access_denied: "模型权限已隔离", model_access_denied: "模型访问被拒绝", routing_model_access_denied: "上游拒绝模型访问", unknown: "结果未知", reserved: "待发送", handed_off: "已交给传输层", not_sent: "未发送", completed: "完成", rate_limited: "限流拒绝", credential_rejected: "凭据已隔离", reconciled: "已核销", rpm_limited: "请求频率（RPM）限制", tpm_limited: "Token 速率（TPM）限制", daily_quota_limited: "日额度限制", quota_exhausted: "额度耗尽" };
 const scopeLabels: Record<string, string> = { key: "Key", provider: "供应商", binding: "模型绑定", quota_group: "共享额度组", unknown: "作用范围未知", request: "请求" };
+const executionLabels: Record<string, string> = { cancelled: "本地已取消", partial_response: "上游响应不完整", execution_unknown: "上游执行结果未知" };
+const formatFailure = ({ failure_code, failure_scope }: Pick<UnknownAttempt, "failure_code" | "failure_scope">) => failure_code ? (executionLabels[failure_code] ?? statusLabels[failure_code] ?? failure_code) + (failure_scope ? " · " + (scopeLabels[failure_scope] ?? failure_scope) : "") : "原因未知";
 const bindingCapabilities = [["tools", "工具调用"], ["parallel_tools", "并行工具"], ["streaming", "流式"], ["image", "内嵌图片"], ["json_mode", "JSON 模式"], ["json_schema", "原生 JSON Schema"], ["structured_streaming", "结构化流式"]] as const;
 const time = (value: string | null) => value ? new Date(value).toLocaleString("zh-CN") : "未知";
 const enabled = (value: boolean) => <Badge variant={value ? "success" : "neutral"}>{value ? "已启用" : "已停用"}</Badge>;
 
 class RoutingConflict extends Error {}
 
-async function request<T>(path: string, method = "GET", body?: object): Promise<T> {
+async function request<T>(path: string, method = "GET", body?: object, signal?: AbortSignal): Promise<T> {
   const headers = new Headers();
   if (method !== "GET") {
     const csrf = document.cookie.split(";").map((value) => value.trim()).find((value) => value.startsWith("csrf_token="))?.slice(11);
     if (csrf) headers.set("X-CSRF-Token", decodeURIComponent(csrf));
   }
   if (body) headers.set("Content-Type", "application/json");
-  const response = await fetch(`/api/model-routing${path}`, { method, headers, body: body ? JSON.stringify(body) : undefined, credentials: "include", cache: "no-store" });
+  const response = await fetch(`/api/model-routing${path}`, { method, headers, body: body ? JSON.stringify(body) : undefined, credentials: "include", cache: "no-store", signal });
   if (response.status === 204) return undefined as T;
   const result = await response.json().catch(() => null);
   if (!response.ok) {
@@ -44,6 +47,13 @@ async function request<T>(path: string, method = "GET", body?: object): Promise<
 }
 
 const loadMigration = () => request<MigrationPreview>("/migration/preview");
+async function loadUnknownAttempts(after: string | null, signal: AbortSignal) {
+  const query = new URLSearchParams({ limit: "50" });
+  if (after) query.set("after", after);
+  const result = await request<UnknownAttemptPage>("/attempts/unknown?" + query, "GET", undefined, signal);
+  if (result.next_cursor === undefined) throw new Error("当前 Gateway 不支持待核销分页，请升级模型路由扩展。");
+  return result;
+}
 const checkMigrationRollback = (batchId: string) => request<RollbackCheck>(`/migration/${encodeURIComponent(batchId)}/rollback-check`);
 
 function Choice({ label, name, options, value }: { label: string; name: string; options: { id: string; name: string }[]; value?: string }) {
@@ -68,7 +78,8 @@ export function ModelRoutingPage() {
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [edit, setEdit] = useState<Edit>();
-  const [unknown, setUnknown] = useState<Attempt>();
+  const [unknown, setUnknown] = useState<Pick<Attempt, "attempt_id">>();
+  const [unknownQueueVersion, setUnknownQueueVersion] = useState(0);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("all");
   const [candidates, setCandidates] = useState<Record<string, string[]>>({});
@@ -106,6 +117,13 @@ export function ModelRoutingPage() {
     setDialogFailure(undefined);
   }
 
+  function openReconciliation(row: Pick<Attempt, "attempt_id">, opener: HTMLButtonElement) {
+    actionOpener.current = opener;
+    setError("");
+    setDialogFailure(undefined);
+    setUnknown(row);
+  }
+
   function restoreActionFocus(event: Event) {
     event.preventDefault();
     const opener = actionOpener.current;
@@ -123,6 +141,7 @@ export function ModelRoutingPage() {
     setBusy(true);
     try {
       if (await load(false)) {
+        if (unknown) setUnknownQueueVersion((version) => version + 1);
         closeAction();
         setError("");
         setNotice("已刷新目录；原操作未重试，请重新确认后提交。");
@@ -211,6 +230,8 @@ export function ModelRoutingPage() {
     try {
       const result = await request<{ released: boolean }>(`/attempts/${unknown.attempt_id}/reconcile`, "POST", { receipt_sha256: values.get("receipt"), upstream_termination_confirmed: true });
       setNotice(result.released ? "已记录凭据并释放并发名额。" : "此尝试已核销，没有重复释放名额。");
+      setAttempts((rows) => rows.map((row) => row.attempt_id === unknown.attempt_id ? { ...row, state: "reconciled" } : row));
+      setUnknownQueueVersion((version) => version + 1);
       await load();
       closeAction();
     } catch (failure) { reportDialogFailure(failure, "核销失败"); }
@@ -235,7 +256,7 @@ export function ModelRoutingPage() {
 
   return <section ref={page} className="space-y-4" aria-label="多 Key 路由"><div className="page-heading"><div><div className="eyebrow">组织 / 模型</div><h1>多 Key 路由</h1><p>管理逻辑模型、模型绑定和供应商凭据。</p></div><Button disabled={loading || busy} onClick={() => void load()}>刷新路由目录</Button></div>
     {error && !edit && !unknown && <div role="alert" className="error-banner">{error}</div>}{notice && <p role="status" className="break-words">{notice}</p>}
-    <Tabs defaultValue="keys"><TabsList aria-label="路由管理视图" className="max-w-full overflow-x-auto"><TabsTrigger value="keys">供应商与 API Key</TabsTrigger><TabsTrigger value="models">模型与绑定</TabsTrigger><TabsTrigger value="status">路由状态</TabsTrigger><TabsTrigger value="migration">旧模型迁移</TabsTrigger></TabsList>
+    <Tabs defaultValue="keys"><TabsList aria-label="路由管理视图" className="max-w-full overflow-x-auto"><TabsTrigger value="keys">供应商与 API Key</TabsTrigger><TabsTrigger value="models">模型与绑定</TabsTrigger><TabsTrigger value="status">路由状态</TabsTrigger><TabsTrigger value="unknown">待核销</TabsTrigger><TabsTrigger value="migration">旧模型迁移</TabsTrigger></TabsList>
       <TabsContent value="keys" className="space-y-4"><ActionRow><Button onClick={openEditor({ resource: "providers", action: "save" })} disabled={!profiles.length || busy}>新增供应商</Button><Button onClick={openEditor({ resource: "keys", action: "save" })} disabled={!data.providers.length || busy}>新增 Key</Button></ActionRow>
         {!profiles.length && <p>未登记连接模板。需要由部署管理员在服务端配置可选地址。</p>}
         <div className="overflow-x-auto"><Table aria-label="供应商"><thead><tr><th>供应商</th><th>协议 / 地址模板</th><th>Key 数</th><th>状态</th><th>操作</th></tr></thead><tbody>{data.providers.map((row) => <tr key={row.id}><td>{row.name}</td><td>{row.protocol}<small>{row.endpoint_profile ?? "原部署配置"}</small></td><td>{row.key_count}</td><td>{enabled(row.enabled)}{!row.configured && <small>端点未登记</small>}</td><td>{actions("providers", row)}</td></tr>)}</tbody></Table></div>
@@ -244,7 +265,8 @@ export function ModelRoutingPage() {
         <div className="overflow-x-auto"><Table aria-label="逻辑模型"><thead><tr><th>模型名称</th><th>状态</th><th>可用 Key（不含请求能力匹配）</th><th>操作</th></tr></thead><tbody>{data.logical_models.map((row) => <tr key={row.id}><td>{row.name}<small>{row.legacy_name || `routing:${row.id}`}</small></td><td>{enabled(row.enabled)}{!row.published && <small>未发布</small>}</td><td>{row.enabled && row.published ? related(row.id).length : 0}</td><td>{actions("models", row, testAction("models", row))}</td></tr>)}</tbody></Table></div>
         <div className="flex flex-wrap gap-2"><SearchInput aria-label="搜索绑定" placeholder="搜索绑定" value={query} onChange={(event) => setQuery(event.target.value)}/><Select value={view} onValueChange={(value) => { setView(value); setFilter("all"); }}><SelectTrigger aria-label="绑定视角" className="!w-36"><SelectValue/></SelectTrigger><SelectContent><SelectItem value="keys">按 Key</SelectItem><SelectItem value="models">按逻辑模型</SelectItem></SelectContent></Select><Select value={filter} onValueChange={setFilter}><SelectTrigger aria-label="筛选绑定" className="!w-44"><SelectValue/></SelectTrigger><SelectContent><SelectItem value="all">全部</SelectItem>{(view === "models" ? data.logical_models : data.keys).map((row) => <SelectItem key={row.id} value={row.id}>{row.name}</SelectItem>)}</SelectContent></Select></div>
         <div className="overflow-x-auto"><Table aria-label="模型绑定"><thead><tr><th>显示名称 / 上游模型</th><th>Key / 逻辑模型</th><th>状态 / 验证</th><th>操作</th></tr></thead><tbody>{visible.map((row) => <tr key={row.id}><td>{row.display_name}<small>{row.upstream_model_id}</small>{row.output_ceiling != null && <small>能力上限 {row.output_ceiling.toLocaleString()} Token</small>}{row.context_budget && <small>上下文 {row.context_budget.window_tokens.toLocaleString()} Token</small>}</td><td>{keyName(row.key_id)}<small>{modelName(row.logical_model_id)}</small></td><td>{enabled(row.enabled)}<small>{statusLabels[row.validation_state] ?? "未知"}</small></td><td>{actions("bindings", row, testAction("bindings", row))}</td></tr>)}</tbody></Table></div></TabsContent>
-      <TabsContent value="status" className="space-y-4"><p>以下是已记录的尝试，不预测下一次 Key 选择。结果未知的尝试仍占用并发名额。</p><div className="overflow-x-auto"><Table aria-label="最近路由尝试"><thead><tr><th>逻辑模型</th><th>Key / 上游模型</th><th>状态 / 原因</th><th>请求标识</th><th>时间</th></tr></thead><tbody>{attempts.map((row) => <tr key={row.attempt_id}><td>{modelName(row.logical_model_id)}</td><td>{keyName(row.key_id)}<small>{row.upstream_model_id}</small></td><td>{statusLabels[row.state] ?? row.state}{row.is_retry ? <small>自动切换</small> : null}{row.failure_code && <small>{statusLabels[row.failure_code] ?? row.failure_code}{row.failure_scope ? " · " + (scopeLabels[row.failure_scope] ?? row.failure_scope) : ""}</small>}{row.state === "unknown" && <Button size="sm" disabled={busy} onClick={(event) => { actionOpener.current = event.currentTarget; setError(""); setDialogFailure(undefined); setUnknown(row); }}>凭证核销</Button>}</td><td><small className="break-all">Request: {row.request_id}</small><small className="break-all">Attempt: {row.attempt_id}</small></td><td>{time(row.started_at)}</td></tr>)}</tbody></Table></div>{!attempts.length && <p>尚无路由尝试。</p>}</TabsContent>
+      <TabsContent value="status" className="space-y-4"><p>以下是已记录的尝试，不预测下一次 Key 选择。结果未知的尝试仍占用并发名额。</p><div className="overflow-x-auto"><Table aria-label="最近路由尝试"><thead><tr><th>逻辑模型</th><th>Key / 上游模型</th><th>状态 / 原因</th><th>请求标识</th><th>时间</th></tr></thead><tbody>{attempts.map((row) => <tr key={row.attempt_id}><td>{modelName(row.logical_model_id)}</td><td>{keyName(row.key_id)}<small>{row.upstream_model_id}</small></td><td>{statusLabels[row.state] ?? row.state}{row.is_retry ? <small>自动切换</small> : null}{row.failure_code && <small>{formatFailure(row)}</small>}{row.state === "unknown" && <Button size="sm" disabled={busy} onClick={(event) => openReconciliation(row, event.currentTarget)}>凭证核销</Button>}</td><td><small className="break-all">Request: {row.request_id}</small><small className="break-all">Attempt: {row.attempt_id}</small></td><td>{time(row.started_at)}</td></tr>)}</tbody></Table></div>{!attempts.length && <p>尚无路由尝试。</p>}</TabsContent>
+      <TabsContent value="unknown"><UnknownAttemptsPanel key={unknownQueueVersion} loadPage={loadUnknownAttempts} keyName={keyName} modelName={modelName} formatTime={time} formatFailure={formatFailure} onReconcile={openReconciliation} busy={busy}/></TabsContent>
       <TabsContent value="migration"><LegacyMigrationPanel loadPreview={loadMigration} checkRollback={checkMigrationRollback} keys={data.keys}/></TabsContent>
     </Tabs>
     {unknown && <Dialog open onOpenChange={(open) => { if (!open && !busy) closeAction(); }}><DialogContent onCloseAutoFocus={restoreActionFocus} aria-busy={busy} title="凭证核销未知请求" description="只有取得上游请求实际终止的证据后才能核销。租约过期或客户端断开不是证据。" closeDisabled={busy}>
