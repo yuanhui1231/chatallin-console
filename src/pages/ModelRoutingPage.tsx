@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { Badge, Button, Checkbox, Dialog, DialogContent, Field, Input, SearchInput, Select, SelectContent, SelectItem, SelectTrigger, SelectValue, Table, Tabs, TabsContent, TabsList, TabsTrigger } from "../components/ui";
-import { LegacyMigrationPanel, type MigrationPreview } from "./LegacyMigrationPanel";
+import { LegacyMigrationPanel, type MigrationPreview, type RollbackCheck } from "./LegacyMigrationPanel";
 
 type RecordBase = { id: string; revision: number; enabled: boolean };
 type Provider = RecordBase & { name: string; protocol: string; key_count: number; endpoint_profile: string | null; configured: boolean };
@@ -40,6 +40,7 @@ async function request<T>(path: string, method = "GET", body?: object): Promise<
 }
 
 const loadMigration = () => request<MigrationPreview>("/migration/preview");
+const checkMigrationRollback = (batchId: string) => request<RollbackCheck>(`/migration/${encodeURIComponent(batchId)}/rollback-check`);
 
 function Choice({ label, name, options, value }: { label: string; name: string; options: { id: string; name: string }[]; value?: string }) {
   return <Field label={label} required><Select name={name} defaultValue={value ?? options[0]?.id} required><SelectTrigger><SelectValue placeholder="请选择"/></SelectTrigger><SelectContent>{options.map((item) => <SelectItem key={item.id} value={item.id}>{item.name}</SelectItem>)}</SelectContent></Select></Field>;
@@ -184,7 +185,7 @@ export function ModelRoutingPage() {
         <div className="flex flex-wrap gap-2"><SearchInput aria-label="搜索绑定" placeholder="搜索绑定" value={query} onChange={(event) => setQuery(event.target.value)}/><Select value={view} onValueChange={(value) => { setView(value); setFilter("all"); }}><SelectTrigger aria-label="绑定视角" className="!w-36"><SelectValue/></SelectTrigger><SelectContent><SelectItem value="keys">按 Key</SelectItem><SelectItem value="models">按逻辑模型</SelectItem></SelectContent></Select><Select value={filter} onValueChange={setFilter}><SelectTrigger aria-label="筛选绑定" className="!w-44"><SelectValue/></SelectTrigger><SelectContent><SelectItem value="all">全部</SelectItem>{(view === "models" ? data.logical_models : data.keys).map((row) => <SelectItem key={row.id} value={row.id}>{row.name}</SelectItem>)}</SelectContent></Select></div>
         <div className="overflow-x-auto"><Table aria-label="模型绑定"><thead><tr><th>显示名称 / 上游模型</th><th>Key / 逻辑模型</th><th>状态 / 验证</th><th>操作</th></tr></thead><tbody>{visible.map((row) => <tr key={row.id}><td>{row.display_name}<small>{row.upstream_model_id}</small>{row.output_ceiling != null && <small>能力上限 {row.output_ceiling.toLocaleString()} Token</small>}{row.context_budget && <small>上下文 {row.context_budget.window_tokens.toLocaleString()} Token</small>}</td><td>{keyName(row.key_id)}<small>{modelName(row.logical_model_id)}</small></td><td>{enabled(row.enabled)}<small>{statusLabels[row.validation_state] ?? "未知"}</small></td><td>{actions("bindings", row, testAction("bindings", row))}</td></tr>)}</tbody></Table></div></TabsContent>
       <TabsContent value="status" className="space-y-4"><p>以下是已记录的尝试，不预测下一次 Key 选择。结果未知的尝试仍占用并发名额。</p><div className="overflow-x-auto"><Table aria-label="最近路由尝试"><thead><tr><th>逻辑模型</th><th>Key / 上游模型</th><th>状态 / 原因</th><th>请求标识</th><th>时间</th></tr></thead><tbody>{attempts.map((row) => <tr key={row.attempt_id}><td>{modelName(row.logical_model_id)}</td><td>{keyName(row.key_id)}<small>{row.upstream_model_id}</small></td><td>{statusLabels[row.state] ?? row.state}{row.is_retry ? <small>自动切换</small> : null}{row.failure_code && <small>{statusLabels[row.failure_code] ?? row.failure_code}{row.failure_scope ? " · " + (scopeLabels[row.failure_scope] ?? row.failure_scope) : ""}</small>}{row.state === "unknown" && <Button size="sm" disabled={busy} onClick={() => { setError(""); setUnknown(row); }}>凭证核销</Button>}</td><td><small className="break-all">Request: {row.request_id}</small><small className="break-all">Attempt: {row.attempt_id}</small></td><td>{time(row.started_at)}</td></tr>)}</tbody></Table></div>{!attempts.length && <p>尚无路由尝试。</p>}</TabsContent>
-      <TabsContent value="migration"><LegacyMigrationPanel loadPreview={loadMigration} keys={data.keys}/></TabsContent>
+      <TabsContent value="migration"><LegacyMigrationPanel loadPreview={loadMigration} checkRollback={checkMigrationRollback} keys={data.keys}/></TabsContent>
     </Tabs>
     {unknown && <Dialog open onOpenChange={(open) => { if (!open && !busy) { setUnknown(undefined); setError(""); } }}><DialogContent title="凭证核销未知请求" description="只有取得上游请求实际终止的证据后才能核销。租约过期或客户端断开不是证据。" closeDisabled={busy}>
       <form className="mt-4 grid gap-3" onSubmit={(event) => void reconcile(event)}>

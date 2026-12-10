@@ -94,6 +94,32 @@ it("loads the migration preview from Gateway and shows blocking conflicts before
   expect(fetchMock.mock.calls.every(([, options]) => options?.method === "GET")).toBe(true);
 });
 
+it("checks rollback eligibility without executing a migration or rollback", async () => {
+  let eligible = false;
+  const fetchMock = vi.fn(async (path: string, _options?: RequestInit) => {
+    if (path.endsWith("/catalog")) return response(catalog);
+    if (path.endsWith("/endpoint-profiles")) return response({ profiles: [] });
+    if (path.endsWith("/attempts")) return response({ attempts: [] });
+    if (path.endsWith("/migration/preview")) return response({ fingerprint: "a".repeat(64), records: [], batches: [{ id: "batch", created_at: "2026-01-01T00:00:00Z", rolled_back_at: null }] });
+    if (path.endsWith("/migration/batch/rollback-check")) return response({ batch_id: "batch", eligible, blocker: eligible ? null : "unsettled_attempts", requires_gateway_shutdown: true });
+    return response({}, 404);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  const user = userEvent.setup();
+  render(<ModelRoutingPage/>);
+  await user.click(await screen.findByRole("tab", { name: "旧模型迁移" }));
+  const check = await screen.findByRole("button", { name: "检查回滚条件" });
+  expect(screen.queryByText(/rollback batch/)).toBeNull();
+  await user.click(check);
+  expect(await screen.findByText(/仍有未结清请求/)).toBeTruthy();
+  expect(screen.queryByText(/rollback batch/)).toBeNull();
+  eligible = true;
+  await user.click(check);
+  expect(await screen.findByText(/执行时重新核验/)).toBeTruthy();
+  expect(screen.getByText(/rollback batch/)).toBeTruthy();
+  expect(fetchMock.mock.calls.every(([, options]) => options?.method === "GET" && !options.body)).toBe(true);
+});
+
 it("saves the declared Binding output ceiling separately from its default", async () => {
   const data = {
     ...catalog,
