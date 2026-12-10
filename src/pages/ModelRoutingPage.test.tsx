@@ -53,7 +53,7 @@ it("shows extension unavailability instead of an empty successful directory", as
 
 it("paginates older unknown attempts separately and reconciles only with terminal evidence", async () => {
   const first = { attempt_id: "a".repeat(32), request_id: "old-request", key_id: "key", logical_model_id: "old-model", upstream_model_id: "example", started_at: "2026-01-01T00:00:00Z", failure_code: "cancelled", failure_scope: null };
-  const last = { ...first, attempt_id: "b".repeat(32), request_id: "later-request" };
+  const last = { ...first, attempt_id: "b".repeat(32), request_id: "later-request", failure_code: "provider_unavailable", failure_scope: "endpoint" };
   let reconciled = false;
   let unavailable = true;
   const fetchMock = vi.fn(async (path: string, _options?: RequestInit) => {
@@ -85,6 +85,7 @@ it("paginates older unknown attempts separately and reconciles only with termina
   expect(await screen.findByText(/old-request/)).toBeTruthy();
   await user.click(screen.getByRole("button", { name: "下一页" }));
   expect(await screen.findByText(/later-request/)).toBeTruthy();
+  expect(screen.getByText("上游服务暂不可用 · 上游端点")).toBeTruthy();
   expect(screen.queryByText(/old-request/)).toBeNull();
   await user.click(screen.getByRole("button", { name: "上一页" }));
   expect(await screen.findByText(/old-request/)).toBeTruthy();
