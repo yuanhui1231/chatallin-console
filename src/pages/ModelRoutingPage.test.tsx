@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from "vitest";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ModelRoutingPage } from "./ModelRoutingPage";
 
@@ -49,6 +49,49 @@ it("shows extension unavailability instead of an empty successful directory", as
   render(<ModelRoutingPage/>);
   expect((await screen.findByRole("alert")).textContent).toContain("未启用模型路由扩展");
   expect(screen.queryByRole("button", { name: "新增供应商" })).toBeNull();
+});
+
+it("requires a fresh edit after a revision conflict and never replays the write", async () => {
+  const initial = { id: "model", revision: 1, name: "Original routing model", enabled: true, published: true };
+  let current = initial;
+  let unavailable = false;
+  const fetchMock = vi.fn(async (path: string, options?: RequestInit) => {
+    if (path.endsWith("/catalog")) return unavailable ? response({}, 503) : response({ ...catalog, logical_models: [current] });
+    if (path.endsWith("/endpoint-profiles")) return response({ profiles: [] });
+    if (path.endsWith("/attempts")) return response({ attempts: [] });
+    if (path.endsWith("/models/model") && options?.method === "PATCH") return response({ detail: { code: "routing_catalog_conflict" } }, 409);
+    return response({}, 404);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  const user = userEvent.setup();
+  render(<ModelRoutingPage/>);
+  await user.click(await screen.findByRole("tab", { name: "模型与绑定" }));
+  const opener = within(screen.getByRole("table", { name: "逻辑模型" })).getByRole("button", { name: "编辑" });
+  await user.click(opener);
+  const dialog = within(screen.getByRole("dialog"));
+  const name = dialog.getByRole("textbox", { name: "名称" }) as HTMLInputElement;
+  await user.clear(name);
+  await user.type(name, "Unapplied draft");
+  current = { ...initial, revision: 2, name: "Other operator's change" };
+  await user.click(dialog.getByRole("button", { name: "确认" }));
+  const alert = await dialog.findByRole("alert");
+  expect(document.activeElement).toBe(alert);
+  expect((dialog.getByRole("button", { name: "确认" }) as HTMLButtonElement).disabled).toBe(true);
+  expect(name.value).toBe("Unapplied draft");
+
+  unavailable = true;
+  await user.click(dialog.getByRole("button", { name: "放弃草稿并刷新目录" }));
+  expect(await dialog.findByText(/刷新失败/)).toBeTruthy();
+  expect(name.value).toBe("Unapplied draft");
+  unavailable = false;
+  await user.click(dialog.getByRole("button", { name: "放弃草稿并刷新目录" }));
+  await waitFor(() => expect(document.activeElement).toBe(opener));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(fetchMock.mock.calls.filter(([, options]) => options?.method === "PATCH")).toHaveLength(1);
+  await user.keyboard("{Enter}");
+  expect((within(screen.getByRole("dialog")).getByRole("textbox", { name: "名称" }) as HTMLInputElement).value).toBe(current.name);
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(document.activeElement).toBe(opener));
 });
 
 it("excludes an isolated Binding from ready Keys and shows the scoped failure", async () => {

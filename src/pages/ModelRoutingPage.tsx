@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FormEvent, type MouseEvent, type ReactNode } from "react";
 import { Badge, Button, Checkbox, Dialog, DialogContent, Field, Input, SearchInput, Select, SelectContent, SelectItem, SelectTrigger, SelectValue, Table, Tabs, TabsContent, TabsList, TabsTrigger } from "../components/ui";
 import { LegacyMigrationPanel, type MigrationPreview, type RollbackCheck } from "./LegacyMigrationPanel";
 
@@ -13,6 +13,7 @@ type Catalog = { providers: Provider[]; keys: Key[]; logical_models: Model[]; bi
 type Resource = "providers" | "keys" | "models" | "bindings";
 type Item = Provider | Key | Model | Binding;
 type Edit = { resource: Resource; item?: Item; action: "save" | "delete" | "rotate" | "test" | "sync"; key?: Key };
+type DialogFailure = { message: string; conflict?: boolean };
 
 const labels: Record<Resource, string> = { providers: "供应商", keys: "API Key", models: "逻辑模型", bindings: "模型绑定" };
 const statusLabels: Record<string, string> = { verified: "验证成功", unverified: "未验证", failed: "验证失败", access_denied: "模型权限已隔离", model_access_denied: "模型访问被拒绝", routing_model_access_denied: "上游拒绝模型访问", unknown: "结果未知", reserved: "待发送", handed_off: "已交给传输层", not_sent: "未发送", completed: "完成", rate_limited: "限流拒绝", credential_rejected: "凭据已隔离", reconciled: "已核销", rpm_limited: "请求频率（RPM）限制", tpm_limited: "Token 速率（TPM）限制", daily_quota_limited: "日额度限制", quota_exhausted: "额度耗尽" };
@@ -20,6 +21,8 @@ const scopeLabels: Record<string, string> = { key: "Key", provider: "供应商",
 const bindingCapabilities = [["tools", "工具调用"], ["parallel_tools", "并行工具"], ["streaming", "流式"], ["image", "内嵌图片"], ["json_mode", "JSON 模式"], ["json_schema", "原生 JSON Schema"], ["structured_streaming", "结构化流式"]] as const;
 const time = (value: string | null) => value ? new Date(value).toLocaleString("zh-CN") : "未知";
 const enabled = (value: boolean) => <Badge variant={value ? "success" : "neutral"}>{value ? "已启用" : "已停用"}</Badge>;
+
+class RoutingConflict extends Error {}
 
 async function request<T>(path: string, method = "GET", body?: object): Promise<T> {
   const headers = new Headers();
@@ -33,7 +36,8 @@ async function request<T>(path: string, method = "GET", body?: object): Promise<
   const result = await response.json().catch(() => null);
   if (!response.ok) {
     if (response.status === 404) throw new Error("当前 Gateway 未启用模型路由扩展，或记录已不存在。");
-    if (response.status === 409) throw new Error(`操作冲突：${result?.detail?.code ?? "请刷新目录后重试"}`);
+    if (response.status === 409) throw new RoutingConflict("操作冲突：目录可能已变更，或当前记录仍有依赖。请刷新后重新确认。");
+    if (response.status === 422) throw new Error("输入不符合要求，请检查填写内容后重试。");
     throw new Error(`请求未完成（${result?.detail?.code ?? response.status}）`);
   }
   return result as T;
@@ -48,11 +52,18 @@ function Choice({ label, name, options, value }: { label: string; name: string; 
 
 function ActionRow({ children }: { children: ReactNode }) { return <div className="flex flex-wrap gap-1.5">{children}</div>; }
 
+function DialogError({ failure }: { failure: DialogFailure }) {
+  const message = useRef<HTMLParagraphElement>(null);
+  useEffect(() => { message.current?.focus(); }, [failure]);
+  return <p ref={message} role="alert" tabIndex={-1} className="error-banner focus-visible:[box-shadow:var(--ds-focus-ring)]">{failure.message}</p>;
+}
+
 export function ModelRoutingPage() {
   const [data, setData] = useState<Catalog>();
   const [attempts, setAttempts] = useState<Attempt[]>([]);
   const [profiles, setProfiles] = useState<{ id: string; name: string }[]>([]);
   const [error, setError] = useState("");
+  const [dialogFailure, setDialogFailure] = useState<DialogFailure>();
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -62,16 +73,64 @@ export function ModelRoutingPage() {
   const [filter, setFilter] = useState("all");
   const [candidates, setCandidates] = useState<Record<string, string[]>>({});
   const [view, setView] = useState("keys");
+  const page = useRef<HTMLElement>(null);
+  const actionOpener = useRef<HTMLButtonElement>(null);
 
-  async function load() {
-    setError(""); setLoading(true);
+  async function load(reportFailure = true) {
+    if (reportFailure) setError("");
+    setLoading(true);
     try {
       const [catalog, endpoints, activity] = await Promise.all([request<Catalog>("/catalog"), request<{ profiles: { id: string }[] }>("/endpoint-profiles"), request<{ attempts: Attempt[] }>("/attempts")]);
       setData(catalog); setProfiles(endpoints.profiles.map(({ id }) => ({ id, name: id }))); setAttempts(activity.attempts);
-    } catch (failure) { setError(failure instanceof Error ? failure.message : "无法读取模型路由目录"); }
+      return true;
+    } catch (failure) {
+      if (reportFailure) setError(failure instanceof Error ? failure.message : "无法读取模型路由目录");
+      return false;
+    }
     finally { setLoading(false); }
   }
   useEffect(() => { void load(); }, []);
+
+  function openEditor(next: Edit) {
+    return (event: MouseEvent<HTMLButtonElement>) => {
+      actionOpener.current = event.currentTarget;
+      setError("");
+      setDialogFailure(undefined);
+      setEdit(next);
+    };
+  }
+
+  function closeAction() {
+    setEdit(undefined);
+    setUnknown(undefined);
+    setDialogFailure(undefined);
+  }
+
+  function restoreActionFocus(event: Event) {
+    event.preventDefault();
+    const opener = actionOpener.current;
+    const target = opener?.isConnected && !opener.disabled ? opener : page.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
+    target?.focus();
+    actionOpener.current = null;
+  }
+
+  function reportDialogFailure(failure: unknown, fallback: string) {
+    setDialogFailure({ message: failure instanceof Error ? failure.message : fallback, conflict: failure instanceof RoutingConflict });
+  }
+
+  async function discardAndRefresh() {
+    if (busy) return;
+    setBusy(true);
+    try {
+      if (await load(false)) {
+        closeAction();
+        setError("");
+        setNotice("已刷新目录；原操作未重试，请重新确认后提交。");
+      } else {
+        setDialogFailure({ conflict: true, message: "刷新失败，原操作未重试。请稍后再刷新，或取消并返回目录。" });
+      }
+    } finally { setBusy(false); }
+  }
 
   async function toggle(resource: Resource, item: Item) {
     setBusy(true); setError("");
@@ -84,12 +143,12 @@ export function ModelRoutingPage() {
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!edit || busy) return;
+    if (!edit || busy || dialogFailure?.conflict) return;
     const { resource, item, action } = edit;
     const values = new FormData(event.currentTarget);
     const value = (field: string) => String(values.get(field) ?? "");
     const path = item ? `/${resource}/${item.id}` : `/${resource}`;
-    setBusy(true); setError(""); setNotice("");
+    setBusy(true); setDialogFailure(undefined); setError(""); setNotice("");
     try {
       if (action === "delete" && item) await request(`${path}?revision=${item.revision}`, "DELETE");
       if (action === "rotate" && item) await request(`${path}/rotate`, "POST", { revision: item.revision, secret: value("secret") });
@@ -137,29 +196,30 @@ export function ModelRoutingPage() {
         }
         await request(path, item ? "PATCH" : "POST", body);
       }
-      setEdit(undefined); await load();
-    } catch (failure) { setError(failure instanceof Error ? failure.message : "操作未完成"); }
+      await load();
+      closeAction();
+    } catch (failure) { reportDialogFailure(failure, "操作未完成"); }
     finally { setBusy(false); }
   }
 
   async function reconcile(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!unknown || busy) return;
+    if (!unknown || busy || dialogFailure?.conflict) return;
     const values = new FormData(event.currentTarget);
     if (!values.has("upstream_done")) return;
-    setBusy(true); setError(""); setNotice("");
+    setBusy(true); setDialogFailure(undefined); setError(""); setNotice("");
     try {
       const result = await request<{ released: boolean }>(`/attempts/${unknown.attempt_id}/reconcile`, "POST", { receipt_sha256: values.get("receipt"), upstream_termination_confirmed: true });
-      setUnknown(undefined);
       setNotice(result.released ? "已记录凭据并释放并发名额。" : "此尝试已核销，没有重复释放名额。");
       await load();
-    } catch (failure) { setError(failure instanceof Error ? failure.message : "核销失败"); }
+      closeAction();
+    } catch (failure) { reportDialogFailure(failure, "核销失败"); }
     finally { setBusy(false); }
   }
 
   if (!data) return <section aria-label="多 Key 路由" className="space-y-3"><h1>多 Key 路由</h1>{error ? <p role="alert">{error}</p> : <p role="status">正在加载路由目录…</p>}<Button disabled={loading} onClick={() => void load()}>刷新路由目录</Button></section>;
-  const actions = (resource: Resource, item: Item, extra: ReactNode = null) => <ActionRow><Button size="sm" disabled={busy} onClick={() => setEdit({ resource, item, action: "save" })}>编辑</Button><Button size="sm" disabled={busy} onClick={() => void toggle(resource, item)}>{item.enabled ? "停用" : "启用"}</Button>{extra}<Button size="sm" disabled={busy} onClick={() => setEdit({ resource, item, action: "delete" })}>删除</Button></ActionRow>;
-  const testAction = (resource: Resource, item: Item) => <Button size="sm" disabled={busy || !item.enabled || ("validation_state" in item && item.validation_state === "access_denied")} onClick={() => setEdit({ resource, item, action: "test" })}>测试</Button>;
+  const actions = (resource: Resource, item: Item, extra: ReactNode = null) => <ActionRow><Button size="sm" disabled={busy} onClick={openEditor({ resource, item, action: "save" })}>编辑</Button><Button size="sm" disabled={busy} onClick={() => void toggle(resource, item)}>{item.enabled ? "停用" : "启用"}</Button>{extra}<Button size="sm" disabled={busy} onClick={openEditor({ resource, item, action: "delete" })}>删除</Button></ActionRow>;
+  const testAction = (resource: Resource, item: Item) => <Button size="sm" disabled={busy || !item.enabled || ("validation_state" in item && item.validation_state === "access_denied")} onClick={openEditor({ resource, item, action: "test" })}>测试</Button>;
   const provider = (id: string) => data.providers.find((row) => row.id === id);
   const modelName = (id: string) => data.logical_models.find((row) => row.id === id)?.name ?? id;
   const keyName = (id: string) => data.keys.find((row) => row.id === id)?.name ?? id;
@@ -173,30 +233,30 @@ export function ModelRoutingPage() {
   const item = edit?.item;
   const savedBudget = item && "context_budget" in item ? item.context_budget : null;
 
-  return <section className="space-y-4" aria-label="多 Key 路由"><div className="page-heading"><div><div className="eyebrow">组织 / 模型</div><h1>多 Key 路由</h1><p>管理逻辑模型、模型绑定和供应商凭据。</p></div><Button disabled={loading || busy} onClick={() => void load()}>刷新路由目录</Button></div>
+  return <section ref={page} className="space-y-4" aria-label="多 Key 路由"><div className="page-heading"><div><div className="eyebrow">组织 / 模型</div><h1>多 Key 路由</h1><p>管理逻辑模型、模型绑定和供应商凭据。</p></div><Button disabled={loading || busy} onClick={() => void load()}>刷新路由目录</Button></div>
     {error && !edit && !unknown && <div role="alert" className="error-banner">{error}</div>}{notice && <p role="status" className="break-words">{notice}</p>}
     <Tabs defaultValue="keys"><TabsList aria-label="路由管理视图" className="max-w-full overflow-x-auto"><TabsTrigger value="keys">供应商与 API Key</TabsTrigger><TabsTrigger value="models">模型与绑定</TabsTrigger><TabsTrigger value="status">路由状态</TabsTrigger><TabsTrigger value="migration">旧模型迁移</TabsTrigger></TabsList>
-      <TabsContent value="keys" className="space-y-4"><ActionRow><Button onClick={() => setEdit({ resource: "providers", action: "save" })} disabled={!profiles.length || busy}>新增供应商</Button><Button onClick={() => setEdit({ resource: "keys", action: "save" })} disabled={!data.providers.length || busy}>新增 Key</Button></ActionRow>
+      <TabsContent value="keys" className="space-y-4"><ActionRow><Button onClick={openEditor({ resource: "providers", action: "save" })} disabled={!profiles.length || busy}>新增供应商</Button><Button onClick={openEditor({ resource: "keys", action: "save" })} disabled={!data.providers.length || busy}>新增 Key</Button></ActionRow>
         {!profiles.length && <p>未登记连接模板。需要由部署管理员在服务端配置可选地址。</p>}
         <div className="overflow-x-auto"><Table aria-label="供应商"><thead><tr><th>供应商</th><th>协议 / 地址模板</th><th>Key 数</th><th>状态</th><th>操作</th></tr></thead><tbody>{data.providers.map((row) => <tr key={row.id}><td>{row.name}</td><td>{row.protocol}<small>{row.endpoint_profile ?? "原部署配置"}</small></td><td>{row.key_count}</td><td>{enabled(row.enabled)}{!row.configured && <small>端点未登记</small>}</td><td>{actions("providers", row)}</td></tr>)}</tbody></Table></div>
-        <div className="overflow-x-auto"><Table aria-label="API Key"><thead><tr><th>Key</th><th>状态</th><th>模型 / 并发</th><th>最近使用 / 创建</th><th>操作</th></tr></thead><tbody>{data.keys.map((row) => <tr key={row.id}><td><strong>{row.name}</strong><small>{provider(row.provider_id)?.name} · <code>{row.masked_secret}</code></small></td><td>{enabled(row.enabled)}{row.credential_rejected && <small>凭据已隔离，请更换密钥</small>}{(row.cooldown_until_epoch ?? 0) * 1000 > Date.now() && <small>冷却至 {time(new Date(row.cooldown_until_epoch! * 1000).toISOString())}</small>}{row.unknown_attempts > 0 && <small>{row.unknown_attempts} 次结果未知</small>}</td><td>{row.binding_count} 个模型<small>{row.active_attempts} / {row.max_concurrency} 并发</small></td><td>{time(row.last_used_at)}<small>{time(row.created_at)}</small></td><td>{actions("keys", row, <>{testAction("keys", row)}<Button size="sm" disabled={busy} onClick={() => setEdit({ resource: "keys", item: row, action: "rotate" })}>更换密钥</Button><Button size="sm" disabled={busy || !row.enabled || row.credential_rejected} onClick={() => setEdit({ resource: "keys", item: row, action: "sync" })}>同步模型</Button>{candidates[row.id]?.length > 0 && <Button size="sm" disabled={!data.logical_models.length || busy} onClick={() => setEdit({ resource: "bindings", key: row, action: "save" })}>从候选添加</Button>}</>)}</td></tr>)}</tbody></Table></div></TabsContent>
-      <TabsContent value="models" className="space-y-4"><ActionRow><Button disabled={busy} onClick={() => setEdit({ resource: "models", action: "save" })}>新增逻辑模型</Button><Button disabled={!data.logical_models.length || !data.keys.length || busy} onClick={() => setEdit({ resource: "bindings", action: "save" })}>新增绑定</Button></ActionRow>
+        <div className="overflow-x-auto"><Table aria-label="API Key"><thead><tr><th>Key</th><th>状态</th><th>模型 / 并发</th><th>最近使用 / 创建</th><th>操作</th></tr></thead><tbody>{data.keys.map((row) => <tr key={row.id}><td><strong>{row.name}</strong><small>{provider(row.provider_id)?.name} · <code>{row.masked_secret}</code></small></td><td>{enabled(row.enabled)}{row.credential_rejected && <small>凭据已隔离，请更换密钥</small>}{(row.cooldown_until_epoch ?? 0) * 1000 > Date.now() && <small>冷却至 {time(new Date(row.cooldown_until_epoch! * 1000).toISOString())}</small>}{row.unknown_attempts > 0 && <small>{row.unknown_attempts} 次结果未知</small>}</td><td>{row.binding_count} 个模型<small>{row.active_attempts} / {row.max_concurrency} 并发</small></td><td>{time(row.last_used_at)}<small>{time(row.created_at)}</small></td><td>{actions("keys", row, <>{testAction("keys", row)}<Button size="sm" disabled={busy} onClick={openEditor({ resource: "keys", item: row, action: "rotate" })}>更换密钥</Button><Button size="sm" disabled={busy || !row.enabled || row.credential_rejected} onClick={openEditor({ resource: "keys", item: row, action: "sync" })}>同步模型</Button>{candidates[row.id]?.length > 0 && <Button size="sm" disabled={!data.logical_models.length || busy} onClick={openEditor({ resource: "bindings", key: row, action: "save" })}>从候选添加</Button>}</>)}</td></tr>)}</tbody></Table></div></TabsContent>
+      <TabsContent value="models" className="space-y-4"><ActionRow><Button disabled={busy} onClick={openEditor({ resource: "models", action: "save" })}>新增逻辑模型</Button><Button disabled={!data.logical_models.length || !data.keys.length || busy} onClick={openEditor({ resource: "bindings", action: "save" })}>新增绑定</Button></ActionRow>
         <div className="overflow-x-auto"><Table aria-label="逻辑模型"><thead><tr><th>模型名称</th><th>状态</th><th>可用 Key（不含请求能力匹配）</th><th>操作</th></tr></thead><tbody>{data.logical_models.map((row) => <tr key={row.id}><td>{row.name}<small>{row.legacy_name || `routing:${row.id}`}</small></td><td>{enabled(row.enabled)}{!row.published && <small>未发布</small>}</td><td>{row.enabled && row.published ? related(row.id).length : 0}</td><td>{actions("models", row, testAction("models", row))}</td></tr>)}</tbody></Table></div>
         <div className="flex flex-wrap gap-2"><SearchInput aria-label="搜索绑定" placeholder="搜索绑定" value={query} onChange={(event) => setQuery(event.target.value)}/><Select value={view} onValueChange={(value) => { setView(value); setFilter("all"); }}><SelectTrigger aria-label="绑定视角" className="!w-36"><SelectValue/></SelectTrigger><SelectContent><SelectItem value="keys">按 Key</SelectItem><SelectItem value="models">按逻辑模型</SelectItem></SelectContent></Select><Select value={filter} onValueChange={setFilter}><SelectTrigger aria-label="筛选绑定" className="!w-44"><SelectValue/></SelectTrigger><SelectContent><SelectItem value="all">全部</SelectItem>{(view === "models" ? data.logical_models : data.keys).map((row) => <SelectItem key={row.id} value={row.id}>{row.name}</SelectItem>)}</SelectContent></Select></div>
         <div className="overflow-x-auto"><Table aria-label="模型绑定"><thead><tr><th>显示名称 / 上游模型</th><th>Key / 逻辑模型</th><th>状态 / 验证</th><th>操作</th></tr></thead><tbody>{visible.map((row) => <tr key={row.id}><td>{row.display_name}<small>{row.upstream_model_id}</small>{row.output_ceiling != null && <small>能力上限 {row.output_ceiling.toLocaleString()} Token</small>}{row.context_budget && <small>上下文 {row.context_budget.window_tokens.toLocaleString()} Token</small>}</td><td>{keyName(row.key_id)}<small>{modelName(row.logical_model_id)}</small></td><td>{enabled(row.enabled)}<small>{statusLabels[row.validation_state] ?? "未知"}</small></td><td>{actions("bindings", row, testAction("bindings", row))}</td></tr>)}</tbody></Table></div></TabsContent>
-      <TabsContent value="status" className="space-y-4"><p>以下是已记录的尝试，不预测下一次 Key 选择。结果未知的尝试仍占用并发名额。</p><div className="overflow-x-auto"><Table aria-label="最近路由尝试"><thead><tr><th>逻辑模型</th><th>Key / 上游模型</th><th>状态 / 原因</th><th>请求标识</th><th>时间</th></tr></thead><tbody>{attempts.map((row) => <tr key={row.attempt_id}><td>{modelName(row.logical_model_id)}</td><td>{keyName(row.key_id)}<small>{row.upstream_model_id}</small></td><td>{statusLabels[row.state] ?? row.state}{row.is_retry ? <small>自动切换</small> : null}{row.failure_code && <small>{statusLabels[row.failure_code] ?? row.failure_code}{row.failure_scope ? " · " + (scopeLabels[row.failure_scope] ?? row.failure_scope) : ""}</small>}{row.state === "unknown" && <Button size="sm" disabled={busy} onClick={() => { setError(""); setUnknown(row); }}>凭证核销</Button>}</td><td><small className="break-all">Request: {row.request_id}</small><small className="break-all">Attempt: {row.attempt_id}</small></td><td>{time(row.started_at)}</td></tr>)}</tbody></Table></div>{!attempts.length && <p>尚无路由尝试。</p>}</TabsContent>
+      <TabsContent value="status" className="space-y-4"><p>以下是已记录的尝试，不预测下一次 Key 选择。结果未知的尝试仍占用并发名额。</p><div className="overflow-x-auto"><Table aria-label="最近路由尝试"><thead><tr><th>逻辑模型</th><th>Key / 上游模型</th><th>状态 / 原因</th><th>请求标识</th><th>时间</th></tr></thead><tbody>{attempts.map((row) => <tr key={row.attempt_id}><td>{modelName(row.logical_model_id)}</td><td>{keyName(row.key_id)}<small>{row.upstream_model_id}</small></td><td>{statusLabels[row.state] ?? row.state}{row.is_retry ? <small>自动切换</small> : null}{row.failure_code && <small>{statusLabels[row.failure_code] ?? row.failure_code}{row.failure_scope ? " · " + (scopeLabels[row.failure_scope] ?? row.failure_scope) : ""}</small>}{row.state === "unknown" && <Button size="sm" disabled={busy} onClick={(event) => { actionOpener.current = event.currentTarget; setError(""); setDialogFailure(undefined); setUnknown(row); }}>凭证核销</Button>}</td><td><small className="break-all">Request: {row.request_id}</small><small className="break-all">Attempt: {row.attempt_id}</small></td><td>{time(row.started_at)}</td></tr>)}</tbody></Table></div>{!attempts.length && <p>尚无路由尝试。</p>}</TabsContent>
       <TabsContent value="migration"><LegacyMigrationPanel loadPreview={loadMigration} checkRollback={checkMigrationRollback} keys={data.keys}/></TabsContent>
     </Tabs>
-    {unknown && <Dialog open onOpenChange={(open) => { if (!open && !busy) { setUnknown(undefined); setError(""); } }}><DialogContent title="凭证核销未知请求" description="只有取得上游请求实际终止的证据后才能核销。租约过期或客户端断开不是证据。" closeDisabled={busy}>
+    {unknown && <Dialog open onOpenChange={(open) => { if (!open && !busy) closeAction(); }}><DialogContent onCloseAutoFocus={restoreActionFocus} aria-busy={busy} title="凭证核销未知请求" description="只有取得上游请求实际终止的证据后才能核销。租约过期或客户端断开不是证据。" closeDisabled={busy}>
       <form className="mt-4 grid gap-3" onSubmit={(event) => void reconcile(event)}>
         <p className="break-all">Attempt: {unknown.attempt_id}</p>
         <Field label="证据 SHA-256" required><Input name="receipt" pattern="[0-9a-f]{64}" maxLength={64} required autoComplete="off"/></Field>
         <label className="inline-flex items-center gap-2"><Checkbox name="upstream_done" required/>已确认上游执行终止</label>
-        {error && <p role="alert" className="error-banner">{error}</p>}
-        <ActionRow><Button disabled={busy} onClick={() => { setUnknown(undefined); setError(""); }}>取消</Button><Button variant="danger" type="submit" loading={busy}>确认核销</Button></ActionRow>
+        {dialogFailure && <DialogError failure={dialogFailure}/>}
+        <ActionRow><Button disabled={busy} onClick={closeAction}>取消</Button>{dialogFailure?.conflict && <Button variant="secondary" disabled={busy} onClick={() => void discardAndRefresh()}>放弃草稿并刷新目录</Button>}<Button variant="danger" type="submit" loading={busy} disabled={dialogFailure?.conflict}>确认核销</Button></ActionRow>
       </form>
     </DialogContent></Dialog>}
-    {edit && <Dialog open onOpenChange={(open) => { if (!open && !busy) { setEdit(undefined); setError(""); } }}><DialogContent title={`${{ save: item ? "编辑" : "新增", delete: "删除", rotate: "更换", test: "测试", sync: "同步" }[edit.action]}${labels[edit.resource]}`} description={edit.action === "test" ? edit.resource === "keys" ? "验证模型列表接口，不验证生成权限。" : "将发送短生成请求，可能产生上游费用。" : edit.action === "delete" ? "删除后不再参与新请求；有关联项的记录不会被删除。" : edit.action === "sync" ? "只读取候选模型，不覆盖或删除现有配置。" : "修改将按修订号保存。"} closeDisabled={busy}>
+    {edit && <Dialog open onOpenChange={(open) => { if (!open && !busy) closeAction(); }}><DialogContent onCloseAutoFocus={restoreActionFocus} aria-busy={busy} title={`${{ save: item ? "编辑" : "新增", delete: "删除", rotate: "更换", test: "测试", sync: "同步" }[edit.action]}${labels[edit.resource]}`} description={edit.action === "test" ? edit.resource === "keys" ? "验证模型列表接口，不验证生成权限。" : "将发送短生成请求，可能产生上游费用。" : edit.action === "delete" ? "删除后不再参与新请求；有关联项的记录不会被删除。" : edit.action === "sync" ? "只读取候选模型，不覆盖或删除现有配置。" : "修改将按修订号保存。"} closeDisabled={busy}>
       <form className="mt-4 grid gap-3" onSubmit={(event) => void submit(event)}>
         {edit.action === "save" && edit.resource !== "bindings" && <Field label="名称" required><Input required name="name" defaultValue={item && "name" in item ? item.name : ""}/></Field>}
         {edit.action === "save" && edit.resource === "models" && item && "published" in item && <Choice name="default_binding_id" label="默认 Binding" options={[{ id: "__auto", name: "按优先级和权重自动选择" }, ...data.bindings.filter((binding) => binding.logical_model_id === item.id).map((binding) => ({ id: binding.id, name: binding.display_name + " / " + keyName(binding.key_id) }))]} value={item.default_binding_id ?? "__auto"}/>}
@@ -206,8 +266,8 @@ export function ModelRoutingPage() {
         {(edit.action === "rotate" || (edit.action === "save" && edit.resource === "keys" && !item)) && <Field label="API Key" required hint="完整密钥只会通过此表单提交，不会再显示。"><Input required type="password" name="secret" autoComplete="new-password"/></Field>}
         {edit.action === "save" && edit.resource === "bindings" && <>{!item && <Choice name="key_id" label="所属 Key" options={edit.key ? [edit.key] : data.keys} value={edit.key?.id}/>}<Choice name="logical_model_id" label="逻辑模型" options={data.logical_models} value={item && "logical_model_id" in item ? item.logical_model_id : undefined}/>{edit.key && candidates[edit.key.id]?.length > 0 && <Choice name="candidate" label="同步候选" options={[{ id: "__manual", name: "手动输入" }, ...candidates[edit.key.id].map((id) => ({ id, name: id }))]}/>}<Field label="上游模型 ID"><Input name="upstream_model_id" defaultValue={item && "upstream_model_id" in item ? item.upstream_model_id : ""}/></Field><Field label="显示名称" required><Input required name="display_name" defaultValue={item && "display_name" in item ? item.display_name : ""}/></Field><div className="flex flex-wrap gap-3">{bindingCapabilities.map(([flag, label]) => <label key={flag} className="inline-flex items-center gap-1.5"><Checkbox name={flag} defaultChecked={Boolean(item && "capabilities" in item && item.capabilities.includes(flag))}/>{label}</label>)}</div><div className="grid grid-cols-2 gap-2"><Field label="温度"><Input name="temperature" type="number" min="0" max="2" step="any" defaultValue={item && "parameters" in item ? item.parameters.temperature : undefined}/></Field><Field label="默认输出 Token"><Input name="max_tokens" type="number" min="1" max="1000000" defaultValue={item && "parameters" in item ? item.parameters.max_tokens : undefined}/></Field></div><Field label="输出能力上限（Token）" hint="根据供应商文档填写，留空表示未声明。默认输出不能超过此上限。"><Input name="output_ceiling" type="number" min="1" max="1000000" defaultValue={item && "capabilities" in item ? item.output_ceiling ?? undefined : undefined}/></Field></>}
         {edit.action === "save" && edit.resource === "bindings" && <div className="grid gap-2 sm:grid-cols-2"><Field label="上下文上限（Token）" hint="仅在已确认上游的文本预算规则时填写。"><Input name="context_window_tokens" type="number" min="1" max="16000000" defaultValue={savedBudget?.window_tokens}/></Field><Field label="协议预留（Token）" hint="填写上游模板等固定开销。两项均留空表示不声明预算。"><Input name="context_overhead_tokens" type="number" min="0" max="15999999" defaultValue={savedBudget?.overhead_tokens}/></Field></div>}
-        {error && <p role="alert" className="error-banner">{error}</p>}
-        <ActionRow><Button disabled={busy} onClick={() => { setEdit(undefined); setError(""); }}>取消</Button><Button variant={edit.action === "delete" ? "danger" : "primary"} type="submit" loading={busy}>确认</Button></ActionRow>
+        {dialogFailure && <DialogError failure={dialogFailure}/>}
+        <ActionRow><Button disabled={busy} onClick={closeAction}>取消</Button>{dialogFailure?.conflict && <Button variant="secondary" disabled={busy} onClick={() => void discardAndRefresh()}>放弃草稿并刷新目录</Button>}<Button variant={edit.action === "delete" ? "danger" : "primary"} type="submit" loading={busy} disabled={dialogFailure?.conflict}>确认</Button></ActionRow>
       </form>
     </DialogContent></Dialog>}
   </section>;
