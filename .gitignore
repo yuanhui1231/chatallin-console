@@ -1,0 +1,10 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.env
+.env.*
+README.local.md
+*.woff
+*.woff2
+*.otf
+*.ttf

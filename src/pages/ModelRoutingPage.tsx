@@ -1,0 +1,157 @@
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { Badge, Button, Checkbox, Dialog, DialogContent, Field, Input, SearchInput, Select, SelectContent, SelectItem, SelectTrigger, SelectValue, Table, Tabs, TabsContent, TabsList, TabsTrigger } from "../components/ui";
+
+type RecordBase = { id: string; revision: number; enabled: boolean };
+type Provider = RecordBase & { name: string; protocol: string; key_count: number; endpoint_profile: string | null; configured: boolean };
+type Key = RecordBase & { provider_id: string; name: string; masked_secret: string; endpoint_profile: string | null; max_concurrency: number; active_attempts: number; unknown_attempts: number; binding_count: number; priority: number; weight: number; quota_group_id: string | null; cooldown_until_epoch: number | null; created_at: string | null; last_used_at: string | null };
+type Model = RecordBase & { name: string; published: boolean };
+type Binding = RecordBase & { key_id: string; logical_model_id: string; upstream_model_id: string; display_name: string; validation_state: string; capabilities: string[]; parameters: { temperature?: number; max_tokens?: number } };
+type Attempt = { attempt_id: string; request_id: string; key_id: string; logical_model_id: string; upstream_model_id: string; started_at: string; state: string; failure_code: string | null; is_retry: number };
+type Catalog = { providers: Provider[]; keys: Key[]; logical_models: Model[]; bindings: Binding[] };
+type Resource = "providers" | "keys" | "models" | "bindings";
+type Item = Provider | Key | Model | Binding;
+type Edit = { resource: Resource; item?: Item; action: "save" | "delete" | "rotate" | "test" | "sync"; key?: Key };
+
+const labels: Record<Resource, string> = { providers: "供应商", keys: "API Key", models: "逻辑模型", bindings: "模型绑定" };
+const statusLabels: Record<string, string> = { verified: "验证成功", unverified: "未验证", failed: "验证失败", unknown: "结果未知", reserved: "待发送", handed_off: "已交给传输层", not_sent: "未发送", completed: "完成", rate_limited: "限流拒绝", reconciled: "已核销" };
+const time = (value: string | null) => value ? new Date(value).toLocaleString("zh-CN") : "未知";
+const enabled = (value: boolean) => <Badge variant={value ? "success" : "neutral"}>{value ? "已启用" : "已停用"}</Badge>;
+
+async function request<T>(path: string, method = "GET", body?: object): Promise<T> {
+  const headers = new Headers();
+  if (method !== "GET") {
+    const csrf = document.cookie.split(";").map((value) => value.trim()).find((value) => value.startsWith("csrf_token="))?.slice(11);
+    if (csrf) headers.set("X-CSRF-Token", decodeURIComponent(csrf));
+  }
+  if (body) headers.set("Content-Type", "application/json");
+  const response = await fetch(`/api/model-routing${path}`, { method, headers, body: body ? JSON.stringify(body) : undefined, credentials: "include", cache: "no-store" });
+  if (response.status === 204) return undefined as T;
+  const result = await response.json().catch(() => null);
+  if (!response.ok) {
+    if (response.status === 404) throw new Error("当前 Gateway 未启用模型路由扩展，或记录已不存在。");
+    if (response.status === 409) throw new Error(`操作冲突：${result?.detail?.code ?? "请刷新目录后重试"}`);
+    throw new Error(`请求未完成（${result?.detail?.code ?? response.status}）`);
+  }
+  return result as T;
+}
+
+function Choice({ label, name, options, value }: { label: string; name: string; options: { id: string; name: string }[]; value?: string }) {
+  return <Field label={label} required><Select name={name} defaultValue={value ?? options[0]?.id} required><SelectTrigger><SelectValue placeholder="请选择"/></SelectTrigger><SelectContent>{options.map((item) => <SelectItem key={item.id} value={item.id}>{item.name}</SelectItem>)}</SelectContent></Select></Field>;
+}
+
+function ActionRow({ children }: { children: ReactNode }) { return <div className="flex flex-wrap gap-1.5">{children}</div>; }
+
+export function ModelRoutingPage() {
+  const [data, setData] = useState<Catalog>();
+  const [attempts, setAttempts] = useState<Attempt[]>([]);
+  const [profiles, setProfiles] = useState<{ id: string; name: string }[]>([]);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [edit, setEdit] = useState<Edit>();
+  const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState("all");
+  const [candidates, setCandidates] = useState<Record<string, string[]>>({});
+  const [view, setView] = useState("keys");
+
+  async function load() {
+    setError(""); setLoading(true);
+    try {
+      const [catalog, endpoints, activity] = await Promise.all([request<Catalog>("/catalog"), request<{ profiles: { id: string }[] }>("/endpoint-profiles"), request<{ attempts: Attempt[] }>("/attempts")]);
+      setData(catalog); setProfiles(endpoints.profiles.map(({ id }) => ({ id, name: id }))); setAttempts(activity.attempts);
+    } catch (failure) { setError(failure instanceof Error ? failure.message : "无法读取模型路由目录"); }
+    finally { setLoading(false); }
+  }
+  useEffect(() => { void load(); }, []);
+
+  async function toggle(resource: Resource, item: Item) {
+    setBusy(true); setError("");
+    try {
+      await request(`/${resource}/${item.id}`, "PATCH", { enabled: !item.enabled, revision: item.revision });
+      await load();
+    } catch (failure) { setError(failure instanceof Error ? failure.message : "无法更新状态"); }
+    finally { setBusy(false); }
+  }
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!edit || busy) return;
+    const { resource, item, action } = edit;
+    const values = new FormData(event.currentTarget);
+    const value = (field: string) => String(values.get(field) ?? "");
+    const path = item ? `/${resource}/${item.id}` : `/${resource}`;
+    setBusy(true); setError(""); setNotice("");
+    try {
+      if (action === "delete" && item) await request(`${path}?revision=${item.revision}`, "DELETE");
+      if (action === "rotate" && item) await request(`${path}/rotate`, "POST", { revision: item.revision, secret: value("secret") });
+      if (action === "test") {
+        const result = await request<{ ok: boolean; code: string | null; duration_ms: number; attempt?: Attempt }>(`${path}/test`, "POST");
+        setNotice(result.ok ? `测试成功：${result.duration_ms} ms${result.attempt ? `，模型 ${result.attempt.upstream_model_id}，Key ${result.attempt.key_id}，Attempt ${result.attempt.attempt_id}` : "。连接成功不代表有模型调用权限。"}` : `测试未通过：${result.code ?? "未知"}`);
+      }
+      if (action === "sync" && item) {
+        const result = await request<{ models: string[]; truncated: boolean }>(`${path}/sync`, "POST");
+        setCandidates((current) => ({ ...current, [item.id]: result.models }));
+        setNotice(`已获取 ${result.models.length} 个候选模型${result.truncated ? "（达到分页上限）" : ""}。未改动已有模型，可在新增绑定时选择。`);
+      }
+      if (action === "save") {
+        const body: Record<string, unknown> = item ? { revision: item.revision } : {};
+        if (resource !== "bindings") body.name = value("name").trim();
+        if (resource === "providers" && value("endpoint_profile") && value("endpoint_profile") !== "__keep") body.endpoint_profile = value("endpoint_profile");
+        if (resource === "keys") {
+          for (const field of ["priority", "max_concurrency", "weight"]) body[field] = Number(value(field));
+          if (!item) { body.provider_id = value("provider_id"); body.secret = value("secret"); if (value("quota_group_id").trim()) body.quota_group_id = value("quota_group_id").trim(); }
+          const profile = value("endpoint_profile");
+          if (profile && profile !== "__inherit") body.endpoint_profile = profile;
+          if (profile === "__inherit" && item) body.inherit_endpoint = true;
+        }
+        if (resource === "bindings") {
+          if (!item) body.key_id = value("key_id");
+          body.upstream_model_id = (value("candidate") && value("candidate") !== "__manual" ? value("candidate") : value("upstream_model_id")).trim();
+          body.display_name = value("display_name").trim(); body.logical_model_id = value("logical_model_id");
+          body.capabilities = ["tools", "streaming", "parallel_tools"].filter((flag) => values.has(flag));
+          body.parameters = Object.fromEntries(["temperature", "max_tokens"].filter((field) => value(field) !== "").map((field) => [field, Number(value(field))]));
+        }
+        await request(path, item ? "PATCH" : "POST", body);
+      }
+      setEdit(undefined); await load();
+    } catch (failure) { setError(failure instanceof Error ? failure.message : "操作未完成"); }
+    finally { setBusy(false); }
+  }
+
+  if (!data) return <section aria-label="多 Key 路由" className="space-y-3"><h1>多 Key 路由</h1>{error ? <p role="alert">{error}</p> : <p role="status">正在加载路由目录…</p>}<Button disabled={loading} onClick={() => void load()}>刷新路由目录</Button></section>;
+  const actions = (resource: Resource, item: Item, extra: ReactNode = null) => <ActionRow><Button size="sm" disabled={busy} onClick={() => setEdit({ resource, item, action: "save" })}>编辑</Button><Button size="sm" disabled={busy} onClick={() => void toggle(resource, item)}>{item.enabled ? "停用" : "启用"}</Button>{extra}<Button size="sm" disabled={busy} onClick={() => setEdit({ resource, item, action: "delete" })}>删除</Button></ActionRow>;
+  const testAction = (resource: Resource, item: Item) => <Button size="sm" disabled={busy || !item.enabled} onClick={() => setEdit({ resource, item, action: "test" })}>测试</Button>;
+  const provider = (id: string) => data.providers.find((row) => row.id === id);
+  const modelName = (id: string) => data.logical_models.find((row) => row.id === id)?.name ?? id;
+  const keyName = (id: string) => data.keys.find((row) => row.id === id)?.name ?? id;
+  const visible = data.bindings.filter((item) => (filter === "all" || (view === "models" ? item.logical_model_id : item.key_id) === filter) && [item.display_name, item.upstream_model_id, keyName(item.key_id), modelName(item.logical_model_id)].join(" ").toLowerCase().includes(query.trim().toLowerCase()));
+  const related = (id: string) => [...new Set(data.bindings.filter((item) => item.enabled && item.logical_model_id === id).map((item) => item.key_id))].map((keyId) => data.keys.find((item) => item.id === keyId)).filter((key): key is Key => Boolean(key?.enabled && provider(key.provider_id)?.enabled && key.active_attempts < key.max_concurrency && (key.cooldown_until_epoch ?? 0) * 1000 <= Date.now()));
+  const item = edit?.item;
+
+  return <section className="space-y-4" aria-label="多 Key 路由"><div className="page-heading"><div><div className="eyebrow">组织 / 模型</div><h1>多 Key 路由</h1><p>管理逻辑模型、模型绑定和供应商凭据。</p></div><Button disabled={loading || busy} onClick={() => void load()}>刷新路由目录</Button></div>
+    {error && !edit && <div role="alert" className="error-banner">{error}</div>}{notice && <p role="status" className="break-words">{notice}</p>}
+    <Tabs defaultValue="keys"><TabsList aria-label="路由管理视图"><TabsTrigger value="keys">供应商与 API Key</TabsTrigger><TabsTrigger value="models">模型与绑定</TabsTrigger><TabsTrigger value="status">路由状态</TabsTrigger></TabsList>
+      <TabsContent value="keys" className="space-y-4"><ActionRow><Button onClick={() => setEdit({ resource: "providers", action: "save" })} disabled={!profiles.length || busy}>新增供应商</Button><Button onClick={() => setEdit({ resource: "keys", action: "save" })} disabled={!data.providers.length || busy}>新增 Key</Button></ActionRow>
+        {!profiles.length && <p>未登记连接模板。需要由部署管理员在服务端配置可选地址。</p>}
+        <div className="overflow-x-auto"><Table aria-label="供应商"><thead><tr><th>供应商</th><th>协议 / 地址模板</th><th>Key 数</th><th>状态</th><th>操作</th></tr></thead><tbody>{data.providers.map((row) => <tr key={row.id}><td>{row.name}</td><td>{row.protocol}<small>{row.endpoint_profile ?? "原部署配置"}</small></td><td>{row.key_count}</td><td>{enabled(row.enabled)}{!row.configured && <small>端点未登记</small>}</td><td>{actions("providers", row)}</td></tr>)}</tbody></Table></div>
+        <div className="overflow-x-auto"><Table aria-label="API Key"><thead><tr><th>Key</th><th>状态</th><th>模型 / 并发</th><th>最近使用 / 创建</th><th>操作</th></tr></thead><tbody>{data.keys.map((row) => <tr key={row.id}><td><strong>{row.name}</strong><small>{provider(row.provider_id)?.name} · <code>{row.masked_secret}</code></small></td><td>{enabled(row.enabled)}{(row.cooldown_until_epoch ?? 0) * 1000 > Date.now() && <small>冷却至 {time(new Date(row.cooldown_until_epoch! * 1000).toISOString())}</small>}{row.unknown_attempts > 0 && <small>{row.unknown_attempts} 次结果未知</small>}</td><td>{row.binding_count} 个模型<small>{row.active_attempts} / {row.max_concurrency} 并发</small></td><td>{time(row.last_used_at)}<small>{time(row.created_at)}</small></td><td>{actions("keys", row, <>{testAction("keys", row)}<Button size="sm" disabled={busy} onClick={() => setEdit({ resource: "keys", item: row, action: "rotate" })}>更换密钥</Button><Button size="sm" disabled={busy || !row.enabled} onClick={() => setEdit({ resource: "keys", item: row, action: "sync" })}>同步模型</Button>{candidates[row.id]?.length > 0 && <Button size="sm" disabled={!data.logical_models.length || busy} onClick={() => setEdit({ resource: "bindings", key: row, action: "save" })}>从候选添加</Button>}</>)}</td></tr>)}</tbody></Table></div></TabsContent>
+      <TabsContent value="models" className="space-y-4"><ActionRow><Button disabled={busy} onClick={() => setEdit({ resource: "models", action: "save" })}>新增逻辑模型</Button><Button disabled={!data.logical_models.length || !data.keys.length || busy} onClick={() => setEdit({ resource: "bindings", action: "save" })}>新增绑定</Button></ActionRow>
+        <div className="overflow-x-auto"><Table aria-label="逻辑模型"><thead><tr><th>模型名称</th><th>状态</th><th>可用 Key（不含请求能力匹配）</th><th>操作</th></tr></thead><tbody>{data.logical_models.map((row) => <tr key={row.id}><td>{row.name}<small>routing:{row.id}</small></td><td>{enabled(row.enabled)}{!row.published && <small>未发布</small>}</td><td>{row.enabled && row.published ? related(row.id).length : 0}</td><td>{actions("models", row, testAction("models", row))}</td></tr>)}</tbody></Table></div>
+        <div className="flex flex-wrap gap-2"><SearchInput aria-label="搜索绑定" placeholder="搜索绑定" value={query} onChange={(event) => setQuery(event.target.value)}/><Select value={view} onValueChange={(value) => { setView(value); setFilter("all"); }}><SelectTrigger aria-label="绑定视角" className="!w-36"><SelectValue/></SelectTrigger><SelectContent><SelectItem value="keys">按 Key</SelectItem><SelectItem value="models">按逻辑模型</SelectItem></SelectContent></Select><Select value={filter} onValueChange={setFilter}><SelectTrigger aria-label="筛选绑定" className="!w-44"><SelectValue/></SelectTrigger><SelectContent><SelectItem value="all">全部</SelectItem>{(view === "models" ? data.logical_models : data.keys).map((row) => <SelectItem key={row.id} value={row.id}>{row.name}</SelectItem>)}</SelectContent></Select></div>
+        <div className="overflow-x-auto"><Table aria-label="模型绑定"><thead><tr><th>显示名称 / 上游模型</th><th>Key / 逻辑模型</th><th>状态 / 验证</th><th>操作</th></tr></thead><tbody>{visible.map((row) => <tr key={row.id}><td>{row.display_name}<small>{row.upstream_model_id}</small></td><td>{keyName(row.key_id)}<small>{modelName(row.logical_model_id)}</small></td><td>{enabled(row.enabled)}<small>{statusLabels[row.validation_state] ?? "未知"}</small></td><td>{actions("bindings", row, testAction("bindings", row))}</td></tr>)}</tbody></Table></div></TabsContent>
+      <TabsContent value="status" className="space-y-4"><p>实际选择取决于请求能力、各 Key 并发和当前限流。以下展示已记录的发送尝试，不预测下一次选择。</p><div className="overflow-x-auto"><Table aria-label="最近路由尝试"><thead><tr><th>逻辑模型</th><th>Key / 上游模型</th><th>状态 / 原因</th><th>时间 / Attempt ID</th></tr></thead><tbody>{attempts.map((row) => <tr key={row.attempt_id}><td>{modelName(row.logical_model_id)}</td><td>{keyName(row.key_id)}<small>{row.upstream_model_id}</small></td><td>{statusLabels[row.state] ?? row.state}{row.is_retry ? <small>自动切换</small> : null}{row.failure_code && <small>{row.failure_code}</small>}</td><td>{time(row.started_at)}<small className="break-all">{row.attempt_id}</small></td></tr>)}</tbody></Table></div>{!attempts.length && <p>尚无路由尝试。</p>}</TabsContent>
+    </Tabs>
+    {edit && <Dialog open onOpenChange={(open) => { if (!open && !busy) { setEdit(undefined); setError(""); } }}><DialogContent title={`${{ save: item ? "编辑" : "新增", delete: "删除", rotate: "更换", test: "测试", sync: "同步" }[edit.action]}${labels[edit.resource]}`} description={edit.action === "test" ? edit.resource === "keys" ? "验证模型列表接口，不验证生成权限。" : "将发送短生成请求，可能产生上游费用。" : edit.action === "delete" ? "删除后不再参与新请求；有关联项的记录不会被删除。" : edit.action === "sync" ? "只读取候选模型，不覆盖或删除现有配置。" : "修改将按修订号保存。"} closeDisabled={busy}>
+      <form className="mt-4 grid gap-3" onSubmit={(event) => void submit(event)}>
+        {edit.action === "save" && edit.resource !== "bindings" && <Field label="名称" required><Input required name="name" defaultValue={item && "name" in item ? item.name : ""}/></Field>}
+        {edit.action === "save" && edit.resource === "providers" && profiles.length > 0 && <Choice name="endpoint_profile" label="地址模板" options={item && "endpoint_profile" in item && !item.endpoint_profile ? [{ id: "__keep", name: "保留原部署配置" }, ...profiles] : profiles} value={item && "endpoint_profile" in item ? item.endpoint_profile ?? "__keep" : undefined}/>}
+        {edit.action === "save" && edit.resource === "keys" && <>{!item && <><Choice name="provider_id" label="所属供应商" options={data.providers}/><Field label="共享额度组" hint="共用账号或项目额度的 Key 必须使用同一组。"><Input name="quota_group_id"/></Field></>}<Choice name="endpoint_profile" label="地址模板" options={[{ id: "__inherit", name: "继承供应商" }, ...profiles]} value={item && "active_attempts" in item ? item.endpoint_profile ?? "__inherit" : "__inherit"}/><div className="grid grid-cols-3 gap-2">{([["max_concurrency", "并发上限", 1], ["priority", "优先级", 0], ["weight", "权重", 1]] as const).map(([name, label, initial]) => <Field key={name} label={label}><Input required type="number" name={name} min={name === "priority" ? -10000 : 1} max={10000} defaultValue={item && "active_attempts" in item ? item[name] : initial}/></Field>)}</div></>}
+        {(edit.action === "rotate" || (edit.action === "save" && edit.resource === "keys" && !item)) && <Field label="API Key" required hint="完整密钥只会通过此表单提交，不会再显示。"><Input required type="password" name="secret" autoComplete="new-password"/></Field>}
+        {edit.action === "save" && edit.resource === "bindings" && <>{!item && <Choice name="key_id" label="所属 Key" options={edit.key ? [edit.key] : data.keys} value={edit.key?.id}/>}<Choice name="logical_model_id" label="逻辑模型" options={data.logical_models} value={item && "logical_model_id" in item ? item.logical_model_id : undefined}/>{edit.key && candidates[edit.key.id]?.length > 0 && <Choice name="candidate" label="同步候选" options={[{ id: "__manual", name: "手动输入" }, ...candidates[edit.key.id].map((id) => ({ id, name: id }))]}/>}<Field label="上游模型 ID"><Input name="upstream_model_id" defaultValue={item && "upstream_model_id" in item ? item.upstream_model_id : ""}/></Field><Field label="显示名称" required><Input required name="display_name" defaultValue={item && "display_name" in item ? item.display_name : ""}/></Field><div className="flex flex-wrap gap-3">{([["tools", "工具调用"], ["parallel_tools", "并行工具"], ["streaming", "流式"]] as const).map(([flag, label]) => <label key={flag} className="inline-flex items-center gap-1.5"><Checkbox name={flag} defaultChecked={Boolean(item && "capabilities" in item && item.capabilities.includes(flag))}/>{label}</label>)}</div><div className="grid grid-cols-2 gap-2"><Field label="温度"><Input name="temperature" type="number" min="0" max="2" step="any" defaultValue={item && "parameters" in item ? item.parameters.temperature : undefined}/></Field><Field label="最大输出 Token"><Input name="max_tokens" type="number" min="1" max="1000000" defaultValue={item && "parameters" in item ? item.parameters.max_tokens : undefined}/></Field></div></>}
+        {error && <p role="alert" className="error-banner">{error}</p>}
+        <ActionRow><Button disabled={busy} onClick={() => { setEdit(undefined); setError(""); }}>取消</Button><Button variant={edit.action === "delete" ? "danger" : "primary"} type="submit" loading={busy}>确认</Button></ActionRow>
+      </form>
+    </DialogContent></Dialog>}
+  </section>;
+}
