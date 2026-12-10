@@ -69,3 +69,32 @@ it("loads the migration preview from Gateway and shows blocking conflicts before
   expect((screen.getByRole("button", { name: /导出计划/ }) as HTMLButtonElement).disabled).toBe(true);
   expect(fetchMock.mock.calls.every(([, options]) => options?.method === "GET")).toBe(true);
 });
+
+it("saves the declared Binding output ceiling separately from its default", async () => {
+  const data = {
+    ...catalog,
+    logical_models: [{ id: "model", name: "Routed model", enabled: true, revision: 1, published: true }],
+    bindings: [{ id: "binding", key_id: "key", logical_model_id: "model", upstream_model_id: "example", display_name: "Example binding", enabled: true, revision: 4, capabilities: ["tools", "future-capability"], output_ceiling: 1000, parameters: { max_tokens: 80 } }],
+  };
+  const fetchMock = vi.fn(async (path: string, _options?: RequestInit) => {
+    if (path.endsWith("/catalog")) return response(data);
+    if (path.endsWith("/endpoint-profiles")) return response({ profiles: [] });
+    if (path.endsWith("/attempts")) return response({ attempts: [] });
+    if (path.endsWith("/bindings/binding")) return response({ id: "binding", revision: 5 });
+    return response({}, 404);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  const user = userEvent.setup();
+  render(<ModelRoutingPage/>);
+  await user.click(await screen.findByRole("tab", { name: "模型与绑定" }));
+  await user.click(within(screen.getByRole("table", { name: "模型绑定" })).getByRole("button", { name: "编辑" }));
+  const dialog = within(screen.getByRole("dialog"));
+  const field = dialog.getByRole("spinbutton", { name: "输出能力上限（Token）" });
+  await user.clear(field);
+  await user.type(field, "512");
+  await user.click(dialog.getByRole("checkbox", { name: "内嵌图片" }));
+  await user.click(dialog.getByRole("button", { name: "确认" }));
+  const call = fetchMock.mock.calls.find(([path]) => path.endsWith("/bindings/binding"));
+  expect(call?.[1]?.method).toBe("PATCH");
+  expect(JSON.parse(String(call?.[1]?.body))).toMatchObject({ revision: 4, output_ceiling: 512, parameters: { max_tokens: 80 }, capabilities: ["future-capability", "tools", "image"] });
+});
