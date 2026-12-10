@@ -50,3 +50,22 @@ it("shows extension unavailability instead of an empty successful directory", as
   expect((await screen.findByRole("alert")).textContent).toContain("未启用模型路由扩展");
   expect(screen.queryByRole("button", { name: "新增供应商" })).toBeNull();
 });
+
+it("loads the migration preview from Gateway and shows blocking conflicts before exporting", async () => {
+  const fetchMock = vi.fn(async (path: string, _options?: RequestInit) => {
+    if (path.endsWith("/catalog")) return response(catalog);
+    if (path.endsWith("/endpoint-profiles")) return response({ profiles: [] });
+    if (path.endsWith("/attempts")) return response({ attempts: [] });
+    if (path.endsWith("/migration/preview")) return response({ fingerprint: "a".repeat(64), batches: [], records: [{ name: "yaml-model", revision: "source-rev", display_name: "Legacy model", provider: "openai-compatible", upstream_model_id: "fixture-model", has_credential: true, blocker: "yaml_name_conflict", providers: [] }] });
+    return response({}, 404);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  const user = userEvent.setup();
+  render(<ModelRoutingPage/>);
+  const tab = await screen.findByRole("tab", { name: "旧模型迁移" });
+  expect(fetchMock.mock.calls.some(([path]) => path.endsWith("/migration/preview"))).toBe(false);
+  await user.click(tab);
+  expect(await screen.findByText("同名 YAML 配置优先")).toBeTruthy();
+  expect((screen.getByRole("button", { name: /导出计划/ }) as HTMLButtonElement).disabled).toBe(true);
+  expect(fetchMock.mock.calls.every(([, options]) => options?.method === "GET")).toBe(true);
+});

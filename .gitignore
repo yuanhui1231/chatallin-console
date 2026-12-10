@@ -4,6 +4,7 @@ dist/
 .env
 .env.*
 README.local.md
+src/styles/fonts.local.css
 *.woff
 *.woff2
 *.otf

@@ -1,0 +1,46 @@
+/* Semantic colors from the supplied CDS stylesheet. Dark is the reference view. */
+:root {
+  color-scheme: dark;
+  --surface-0: #0b0b0b; --surface-1: #151515; --surface-2: #1a1a1a; --surface-3: #202020; --surface-sidebar: #111;
+  --foreground: #efefef; --secondary: #c2c2c2; --muted: #878787; --link: #6aabf1; --focus: #257de0;
+  --success: #72d071; --warning: #e49c06; --danger: #f49090;
+  --primary-fill: #efefef; --primary-hover: #e0e0e0; --on-primary: #0b0b0b;
+  --border-subtle: #ffffff0a; --border-default: #ffffff1a; --border-strong: #ffffff33;
+  --fill-ghost-hover: #ffffff13; --fill-selected: #ffffff26; --fill-secondary: #ffffff1a; --fill-secondary-hover: #ffffff24; --fill-field: #ffffff0d;
+  --warning-surface: #201304; --danger-surface: #2e0a0b; --overlay: #000000aa;
+  --ds-shadow-popover: 0 8px 24px #00000052, 0 2px 6px #0003;
+  --ds-primary-hover: #d7d7d7; --ds-primary-pressed-layer: #0000001a; --ds-ghost-hover: #ffffff13; --ds-secondary-fill: #ffffff26;
+  --ds-control-text: #ffffffed; --ds-disabled-fill: #ffffff0d; --ds-disabled-text: #fff6;
+  --ds-danger-fill: #c83839;
+  --ds-danger-hover: #b62e30;
+  --ds-on-danger: #fff;
+  --ds-success-surface: #111a10;
+  --ds-info-surface: #021833;
+  --ds-tooltip-bg: #303030; --ds-tooltip-fg: #efefef;
+  --ds-calendar-accent: #6aabf1; --ds-calendar-accent-text: #0b0b0b; --ds-calendar-range: #173b61; --ds-calendar-today: #84b9f3; --ds-calendar-text: var(--foreground); --ds-calendar-disabled: #878787;
+  --ds-checkbox-fill: #6aabf1; --ds-checkbox-hover: #84b9f3; --ds-checkbox-ink: #0b0b0b; --ds-checkbox-edge-hover: #ffffff66; --ds-switch-track: rgb(255 255 255 / 20%); --ds-switch-track-hover: rgb(255 255 255 / 35%); --ds-alert-danger-fill: rgb(220 60 61 / 20%); --ds-dialog-muted: var(--secondary);
+  --console-page-bg: #191919; --console-chrome-bg: #121212; --console-card-fill: #202020; --console-card-hover: #242424;
+  --console-model-blue: #6aabf1; --console-model-orange: #f39e77; --console-model-sand: #f0eee6; --console-model-green: #bcd1ca;
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --surface-0: #f9f9f9; --surface-1: #fcfcfc; --surface-2: #fff; --surface-3: #fff; --surface-sidebar: #f9f9f9;
+  --foreground: #0b0b0b; --secondary: #515151; --muted: #878787; --link: #1757ac; --focus: #257de0;
+  --success: #006c10; --warning: #794c02; --danger: #a42528;
+  --primary-fill: #191919; --primary-hover: #444; --on-primary: #fff;
+  --border-subtle: #00000014; --border-default: #0000001a; --border-strong: #00000033;
+  --fill-ghost-hover: #00000013; --fill-selected: #0000001a; --fill-secondary: #0000000d; --fill-secondary-hover: #00000013; --fill-field: #0000000d;
+  --warning-surface: #f9eeda; --danger-surface: #fceaea; --overlay: #00000080;
+  --ds-shadow-popover: 0 8px 24px #0000001f, 0 2px 6px #00000014;
+  --ds-primary-hover: #3c3c3c; --ds-primary-pressed-layer: #ffffff26; --ds-ghost-hover: #0000000d; --ds-secondary-fill: #0000000d;
+  --ds-control-text: #000000e6; --ds-disabled-fill: #00000006; --ds-disabled-text: #0007;
+  --ds-danger-fill: #c83839;
+  --ds-danger-hover: #a42528;
+  --ds-on-danger: #fff;
+  --ds-success-surface: #e5f5e5;
+  --ds-info-surface: #e7f2fc;
+  --ds-tooltip-bg: #0b0b0b; --ds-tooltip-fg: #fff;
+  --ds-calendar-accent: #257de0; --ds-calendar-accent-text: #fff; --ds-calendar-range: rgb(37 125 224 / 12%); --ds-calendar-today: #1757ac; --ds-calendar-text: rgb(0 0 0 / 90%); --ds-calendar-disabled: rgb(11 11 11 / 35%);
+  --ds-checkbox-fill: #257de0; --ds-checkbox-hover: #2370cd; --ds-checkbox-ink: #fff; --ds-checkbox-edge-hover: #0b0b0b66; --ds-switch-track: rgb(11 11 11 / 20%); --ds-switch-track-hover: rgb(11 11 11 / 35%); --ds-alert-danger-fill: rgb(220 60 61 / 12%); --ds-dialog-muted: rgb(0 0 0 / 60%);
+  --console-page-bg: #fff; --console-chrome-bg: #fcfcfc; --console-card-fill: #f7f7f7; --console-card-hover: #f1f1f1;
+}
