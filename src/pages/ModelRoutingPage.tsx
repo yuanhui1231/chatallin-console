@@ -17,7 +17,7 @@ type Edit = { resource: Resource; item?: Item; action: "save" | "delete" | "rota
 const labels: Record<Resource, string> = { providers: "供应商", keys: "API Key", models: "逻辑模型", bindings: "模型绑定" };
 const statusLabels: Record<string, string> = { verified: "验证成功", unverified: "未验证", failed: "验证失败", access_denied: "模型权限已隔离", model_access_denied: "模型访问被拒绝", routing_model_access_denied: "上游拒绝模型访问", unknown: "结果未知", reserved: "待发送", handed_off: "已交给传输层", not_sent: "未发送", completed: "完成", rate_limited: "限流拒绝", credential_rejected: "凭据已隔离", reconciled: "已核销", rpm_limited: "请求频率（RPM）限制", tpm_limited: "Token 速率（TPM）限制", daily_quota_limited: "日额度限制", quota_exhausted: "额度耗尽" };
 const scopeLabels: Record<string, string> = { key: "Key", provider: "供应商", binding: "模型绑定", quota_group: "共享额度组", unknown: "作用范围未知", request: "请求" };
-const bindingCapabilities = [["tools", "工具调用"], ["parallel_tools", "并行工具"], ["streaming", "流式"], ["image", "内嵌图片"], ["json_mode", "JSON 模式"], ["json_schema", "原生 JSON Schema"]] as const;
+const bindingCapabilities = [["tools", "工具调用"], ["parallel_tools", "并行工具"], ["streaming", "流式"], ["image", "内嵌图片"], ["json_mode", "JSON 模式"], ["json_schema", "原生 JSON Schema"], ["structured_streaming", "结构化流式"]] as const;
 const time = (value: string | null) => value ? new Date(value).toLocaleString("zh-CN") : "未知";
 const enabled = (value: boolean) => <Badge variant={value ? "success" : "neutral"}>{value ? "已启用" : "已停用"}</Badge>;
 
