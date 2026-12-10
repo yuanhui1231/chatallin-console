@@ -59,6 +59,6 @@ export function LegacyMigrationPanel({ loadPreview, keys }: { loadPreview: () =>
       </div>}</td></tr>;
     })}</tbody></Table></div>}
     <p>导出不执行迁移。停止所有 Gateway 进程后，由部署管理员执行 <code className="break-all">python -m deerflow_extension_model_routing.migrate_legacy apply legacy-model-migration.json --confirm-all-gateways-stopped</code>。已有 Key 的地址、凭据和修订号会在执行时复核。</p>
-    {!!preview?.batches.length && <div className="overflow-x-auto"><Table aria-label="迁移批次"><thead><tr><th>批次</th><th>执行时间</th><th>状态 / 回滚</th></tr></thead><tbody>{preview.batches.map((batch) => <tr key={batch.id}><td><code>{batch.id}</code></td><td>{new Date(batch.created_at).toLocaleString("zh-CN")}</td><td>{batch.rolled_back_at ? "已回滚" : <><span>已迁移</span><small>停机后运行 <code>migrate_legacy rollback {batch.id} --confirm-all-gateways-stopped</code></small></>}</td></tr>)}</tbody></Table></div>}
+    {!!preview?.batches.length && <div className="overflow-x-auto"><Table aria-label="迁移批次"><thead><tr><th>批次</th><th>执行时间</th><th>状态 / 回滚</th></tr></thead><tbody>{preview.batches.map((batch) => <tr key={batch.id}><td><code>{batch.id}</code></td><td>{new Date(batch.created_at).toLocaleString("zh-CN")}</td><td>{batch.rolled_back_at ? "已回滚" : <><span>已迁移</span><small className="max-w-[24rem] whitespace-normal break-all">停机后运行 <code>migrate_legacy rollback {batch.id} --confirm-all-gateways-stopped</code></small></>}</td></tr>)}</tbody></Table></div>}
   </section>;
 }
