@@ -51,6 +51,30 @@ it("shows extension unavailability instead of an empty successful directory", as
   expect(screen.queryByRole("button", { name: "新增供应商" })).toBeNull();
 });
 
+it("excludes an isolated Binding from ready Keys and shows the scoped failure", async () => {
+  const data = {
+    ...catalog,
+    logical_models: [{ id: "model", name: "Routed model", enabled: true, revision: 1, published: true }],
+    bindings: [{ id: "binding", key_id: "key", logical_model_id: "model", upstream_model_id: "example", display_name: "Isolated binding", enabled: true, validation_state: "access_denied" }],
+  };
+  vi.stubGlobal("fetch", vi.fn(async (path: string) => {
+    if (path.endsWith("/catalog")) return response(data);
+    if (path.endsWith("/endpoint-profiles")) return response({ profiles: [] });
+    if (path.endsWith("/attempts")) return response({ attempts: [{ attempt_id: "attempt", request_id: "request", key_id: "key", logical_model_id: "model", upstream_model_id: "example", started_at: "2026-01-01T00:00:00Z", state: "model_access_denied", failure_code: "routing_model_access_denied", failure_scope: "binding" }] });
+    return response({}, 404);
+  }));
+  const user = userEvent.setup();
+  render(<ModelRoutingPage/>);
+  await user.click(await screen.findByRole("tab", { name: "模型与绑定" }));
+  const modelRow = within(screen.getByRole("row", { name: /Routed model routing:model/ }));
+  expect(modelRow.getByRole("cell", { name: "0" })).toBeTruthy();
+  const bindingRow = within(screen.getByRole("row", { name: /Isolated binding/ }));
+  expect(bindingRow.getByText("模型权限已隔离")).toBeTruthy();
+  expect((bindingRow.getByRole("button", { name: "测试" }) as HTMLButtonElement).disabled).toBe(true);
+  await user.click(screen.getByRole("tab", { name: "路由状态" }));
+  expect(screen.getByText("上游拒绝模型访问 · 模型绑定")).toBeTruthy();
+});
+
 it("loads the migration preview from Gateway and shows blocking conflicts before exporting", async () => {
   const fetchMock = vi.fn(async (path: string, _options?: RequestInit) => {
     if (path.endsWith("/catalog")) return response(catalog);

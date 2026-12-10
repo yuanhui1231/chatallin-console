@@ -14,8 +14,8 @@ type Item = Provider | Key | Model | Binding;
 type Edit = { resource: Resource; item?: Item; action: "save" | "delete" | "rotate" | "test" | "sync"; key?: Key };
 
 const labels: Record<Resource, string> = { providers: "供应商", keys: "API Key", models: "逻辑模型", bindings: "模型绑定" };
-const statusLabels: Record<string, string> = { verified: "验证成功", unverified: "未验证", failed: "验证失败", unknown: "结果未知", reserved: "待发送", handed_off: "已交给传输层", not_sent: "未发送", completed: "完成", rate_limited: "限流拒绝", credential_rejected: "凭据已隔离", reconciled: "已核销", rpm_limited: "请求频率（RPM）限制", tpm_limited: "Token 速率（TPM）限制", daily_quota_limited: "日额度限制", quota_exhausted: "额度耗尽" };
-const scopeLabels: Record<string, string> = { key: "Key", provider: "供应商", quota_group: "共享额度组", unknown: "作用范围未知", request: "请求" };
+const statusLabels: Record<string, string> = { verified: "验证成功", unverified: "未验证", failed: "验证失败", access_denied: "模型权限已隔离", model_access_denied: "模型访问被拒绝", routing_model_access_denied: "上游拒绝模型访问", unknown: "结果未知", reserved: "待发送", handed_off: "已交给传输层", not_sent: "未发送", completed: "完成", rate_limited: "限流拒绝", credential_rejected: "凭据已隔离", reconciled: "已核销", rpm_limited: "请求频率（RPM）限制", tpm_limited: "Token 速率（TPM）限制", daily_quota_limited: "日额度限制", quota_exhausted: "额度耗尽" };
+const scopeLabels: Record<string, string> = { key: "Key", provider: "供应商", binding: "模型绑定", quota_group: "共享额度组", unknown: "作用范围未知", request: "请求" };
 const bindingCapabilities = [["tools", "工具调用"], ["parallel_tools", "并行工具"], ["streaming", "流式"], ["image", "内嵌图片"], ["json_mode", "JSON 模式"], ["json_schema", "原生 JSON Schema"]] as const;
 const time = (value: string | null) => value ? new Date(value).toLocaleString("zh-CN") : "未知";
 const enabled = (value: boolean) => <Badge variant={value ? "success" : "neutral"}>{value ? "已启用" : "已停用"}</Badge>;
@@ -148,12 +148,12 @@ export function ModelRoutingPage() {
 
   if (!data) return <section aria-label="多 Key 路由" className="space-y-3"><h1>多 Key 路由</h1>{error ? <p role="alert">{error}</p> : <p role="status">正在加载路由目录…</p>}<Button disabled={loading} onClick={() => void load()}>刷新路由目录</Button></section>;
   const actions = (resource: Resource, item: Item, extra: ReactNode = null) => <ActionRow><Button size="sm" disabled={busy} onClick={() => setEdit({ resource, item, action: "save" })}>编辑</Button><Button size="sm" disabled={busy} onClick={() => void toggle(resource, item)}>{item.enabled ? "停用" : "启用"}</Button>{extra}<Button size="sm" disabled={busy} onClick={() => setEdit({ resource, item, action: "delete" })}>删除</Button></ActionRow>;
-  const testAction = (resource: Resource, item: Item) => <Button size="sm" disabled={busy || !item.enabled} onClick={() => setEdit({ resource, item, action: "test" })}>测试</Button>;
+  const testAction = (resource: Resource, item: Item) => <Button size="sm" disabled={busy || !item.enabled || ("validation_state" in item && item.validation_state === "access_denied")} onClick={() => setEdit({ resource, item, action: "test" })}>测试</Button>;
   const provider = (id: string) => data.providers.find((row) => row.id === id);
   const modelName = (id: string) => data.logical_models.find((row) => row.id === id)?.name ?? id;
   const keyName = (id: string) => data.keys.find((row) => row.id === id)?.name ?? id;
   const visible = data.bindings.filter((item) => (filter === "all" || (view === "models" ? item.logical_model_id : item.key_id) === filter) && [item.display_name, item.upstream_model_id, keyName(item.key_id), modelName(item.logical_model_id)].join(" ").toLowerCase().includes(query.trim().toLowerCase()));
-  const related = (id: string) => [...new Set(data.bindings.filter((item) => item.enabled && item.logical_model_id === id).map((item) => item.key_id))].map((keyId) => data.keys.find((item) => item.id === keyId)).filter((key): key is Key => Boolean(key?.enabled && !key.credential_rejected && provider(key.provider_id)?.enabled && key.active_attempts < key.max_concurrency && (key.cooldown_until_epoch ?? 0) * 1000 <= Date.now()));
+  const related = (id: string) => [...new Set(data.bindings.filter((item) => item.enabled && item.validation_state !== "access_denied" && item.logical_model_id === id).map((item) => item.key_id))].map((keyId) => data.keys.find((item) => item.id === keyId)).filter((key): key is Key => Boolean(key?.enabled && !key.credential_rejected && provider(key.provider_id)?.enabled && key.active_attempts < key.max_concurrency && (key.cooldown_until_epoch ?? 0) * 1000 <= Date.now()));
   const item = edit?.item;
 
   return <section className="space-y-4" aria-label="多 Key 路由"><div className="page-heading"><div><div className="eyebrow">组织 / 模型</div><h1>多 Key 路由</h1><p>管理逻辑模型、模型绑定和供应商凭据。</p></div><Button disabled={loading || busy} onClick={() => void load()}>刷新路由目录</Button></div>
