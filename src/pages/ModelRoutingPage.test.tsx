@@ -116,9 +116,11 @@ it("saves the declared Binding output ceiling separately from its default", asyn
   const field = dialog.getByRole("spinbutton", { name: "输出能力上限（Token）" });
   await user.clear(field);
   await user.type(field, "512");
+  await user.type(dialog.getByRole("spinbutton", { name: "上下文上限（Token）" }), "32768");
+  await user.type(dialog.getByRole("spinbutton", { name: "协议预留（Token）" }), "128");
   await user.click(dialog.getByRole("checkbox", { name: "内嵌图片" }));
   await user.click(dialog.getByRole("button", { name: "确认" }));
   const call = fetchMock.mock.calls.find(([path]) => path.endsWith("/bindings/binding"));
   expect(call?.[1]?.method).toBe("PATCH");
-  expect(JSON.parse(String(call?.[1]?.body))).toMatchObject({ revision: 4, output_ceiling: 512, parameters: { max_tokens: 80 }, capabilities: ["future-capability", "tools", "image"] });
+  expect(JSON.parse(String(call?.[1]?.body))).toMatchObject({ revision: 4, output_ceiling: 512, context_budget: { window_tokens: 32768, overhead_tokens: 128 }, parameters: { max_tokens: 80 }, capabilities: ["future-capability", "tools", "image"] });
 });
