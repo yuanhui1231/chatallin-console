@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 5176",
     "build": "tsc -b && vite build",
+    "deploy:local": "npm run build && node scripts/deploy-local.mjs",
     "test": "vitest run"
   },
   "dependencies": {

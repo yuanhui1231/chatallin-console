@@ -3,6 +3,9 @@
 @import "tw-animate-css";
 
 @theme inline {
+  --breakpoint-console-stats: 62rem;
+  --breakpoint-console-table: 70rem;
+  --breakpoint-console-grid: 72.5rem;
   --font-sans: var(--ds-font-sans);
   --font-serif: var(--ds-font-serif);
   --font-mono: var(--ds-font-mono);
@@ -35,40 +38,4 @@
 }
 
 :root, body { @apply bg-surface-1 text-foreground; }
-.topbar { @apply bg-surface-0 border-border-subtle; }
-.sidebar { @apply bg-sidebar border-border-subtle; }
-.topbar-search, .searchbox, .modal input:not([type=checkbox]), .modal select, .login-card input { @apply bg-field border-border-default text-foreground; }
-.searchbox input { @apply text-foreground; }
-.topbar-search, .top-user, .icon-button, .nav-item, .sidebar-account span, .page-heading p, .modal-title p, .login-card p, .eyebrow, .card-label, .card-label svg, .subtle, .muted, .chart-column, .chart-empty, .section-heading span, .model-card-body > span, .resource-card > span, .resource-card em, .toolbar, .footnote, .empty, td small, footer, .modal label > span, .modal-actions > span, .loading-screen { @apply text-muted; }
-.top-actions a:hover, .text-link, .text-link:hover { @apply text-link; }
-.icon-button:hover, .nav-item:hover, .resource-card:hover { @apply bg-ghost-hover text-foreground; }
-.nav-item.selected { @apply bg-selected text-foreground; }
-.nav-item .chevron, .nav-group { @apply text-muted; }
-.top-divider, .chart-track, .sidebar-account, footer, .modal-actions, th, td { @apply border-border-default; }
-.top-divider { background: var(--border-default); }
-.avatar { @apply bg-surface-3 border-border-default text-secondary; }
-.button { @apply bg-secondary-fill border-border-default text-foreground; }
-.button:hover:not(:disabled) { @apply bg-secondary-hover; }
-.button.light { @apply bg-primary-fill border-primary-fill text-on-primary; }
-.button.light:hover:not(:disabled) { @apply bg-primary-hover; }
-.panel, .model-card { @apply bg-surface-2 border-border-subtle; }
-.model-card:hover { @apply bg-surface-3; }
-.metric-ring { @apply border-border-strong; }
-.chart-bar { @apply bg-link; }
-.badge { @apply bg-secondary-fill text-secondary; }
-.status-dot { @apply bg-muted; }
-.badge.live .status-dot, footer svg { @apply bg-success; }
-footer svg { background: transparent; color: var(--success); }
-.resource-card, .empty strong, td strong { @apply text-foreground; }
-th, .select-label select { @apply bg-surface-3 text-secondary border-border-default; }
-td, .modal form > label, .login-card label { @apply text-secondary; }
-.select-label select, .modal { @apply border-border-default; }
-.scope-note { @apply bg-warning-surface border-warning text-warning; }
-.error-banner { @apply bg-danger-surface border-danger text-danger; }
-.error-banner button, .form-message, .login-card .form-message { @apply text-danger; }
-.modal-backdrop { background: var(--overlay); }
-.login-page { background: var(--surface-1); }
-.checkbox input { accent-color: var(--focus); }
-button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible { outline-color: var(--focus); }
-input::placeholder { color: var(--muted); }
-.login-theme { display: flex; justify-content: space-between; align-items: center; }
+input::placeholder, textarea::placeholder { color: var(--placeholder); }

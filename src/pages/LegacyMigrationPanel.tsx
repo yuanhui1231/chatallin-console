@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { Badge, Button, Field, Select, SelectContent, SelectItem, SelectTrigger, SelectValue, Table } from "../components/ui";
+import { ArrowDownToLine, ArrowLeftRight, ChevronRight, RefreshCw } from "lucide-react";
+import { Badge, Banner, Button, CodeBlock, ConsoleCard, Field, Select, SelectContent, SelectItem, SelectTrigger, SelectValue, Table } from "../components/ui";
 
 type Provider = { id: string; name: string; revision: number };
 type Key = Provider & { provider_id: string; masked_secret: string; enabled: boolean };
@@ -60,20 +61,45 @@ export function LegacyMigrationPanel({ loadPreview, checkRollback, keys }: { loa
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
-  return <section className="space-y-4" aria-label="旧模型迁移预览">
-    <p>扫描 Gateway 的旧加密目录。每条记录单独确认 Key 归属，不会根据密钥自动合并。</p>
-    <div className="flex flex-wrap gap-2"><Button disabled={busy || rollback?.pending} onClick={() => void refresh()}>刷新迁移预览</Button><Button disabled={!plan.length || plan.length > 500 || busy} onClick={exportPlan}>导出计划（{plan.length} 条）</Button></div>
-    {busy && <p role="status">正在读取旧目录…</p>}{error && <p role="alert">{error}</p>}
-    {!!preview && !preview.records.length && <p>未找到旧目录记录。</p>}
-    {!!preview?.records.length && <div className="overflow-x-auto"><Table aria-label="旧目录记录"><thead><tr><th>原模型 / 内部标识</th><th>原供应商 / 凭据</th><th>目标上游模型</th><th>归属确认</th></tr></thead><tbody>{preview.records.map((row) => {
+  return <section className="flex min-w-0 flex-col gap-4 text-sm leading-5" aria-label="旧模型迁移预览">
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex items-center gap-2">
+        <h2 className="m-0 text-[15px] font-medium">旧目录记录</h2>
+        {preview && <Badge>{preview.records.length}</Badge>}
+      </div>
+      <div className="flex flex-wrap gap-2">
+        <Button disabled={busy || rollback?.pending} leftIcon={<RefreshCw size={15}/>} onClick={() => void refresh()}>刷新迁移预览</Button>
+        <Button variant="primary" leftIcon={<ArrowDownToLine size={15}/>} disabled={!plan.length || plan.length > 500 || busy} onClick={exportPlan}>导出计划（{plan.length} 条）</Button>
+      </div>
+    </div>
+    {busy && <p className="m-0 text-secondary" role="status">正在读取旧目录…</p>}
+    {error && <Banner variant="danger">{error}</Banner>}
+    {!!preview && !preview.records.length && <ConsoleCard className="flex min-h-36 flex-col items-center justify-center gap-2 text-center">
+      <ArrowLeftRight size={22} strokeWidth={1.6} aria-hidden="true" className="text-secondary"/>
+      <p role="status" className="m-0 font-medium">未找到旧目录记录。</p>
+      <p className="m-0 text-[13px] text-secondary">此处仅显示 Gateway 旧加密目录中的模型。</p>
+    </ConsoleCard>}
+    {!!preview?.records.length && <p className="m-0 text-[13px] text-secondary">请逐条确认 Key 归属。系统不会根据密钥自动合并。</p>}
+    {!!preview?.records.length && <div className="min-w-0"><Table aria-label="旧目录记录"><thead><tr><th>原模型 / 内部标识</th><th>原供应商 / 凭据</th><th>目标上游模型</th><th>归属确认</th></tr></thead><tbody>{preview.records.map((row) => {
       const choice = choices[row.name];
       return <tr key={row.name}><td>{row.display_name || row.name}<small>{row.name}</small></td><td>{row.provider}<small>{row.has_credential ? "已保存" : "缺少密钥"}</small></td><td>{row.upstream_model_id}</td><td>{row.blocker || !row.providers.length ? <Badge variant="neutral">{row.blocker ? blockers[row.blocker] ?? row.blocker : "无可用的匹配供应商"}</Badge> : <div className="grid min-w-48 gap-2">
         <Field label="目标供应商"><Select value={choice?.providerId ?? ""} onValueChange={(providerId) => setChoices((current) => ({ ...current, [row.name]: { providerId, keyId: "" } }))}><SelectTrigger aria-label={row.name + " 的目标供应商"}><SelectValue placeholder="选择匹配供应商"/></SelectTrigger><SelectContent>{row.providers.map((provider) => <SelectItem key={provider.id} value={provider.id}>{provider.name}</SelectItem>)}</SelectContent></Select></Field>
         <Field label="Key 归属"><Select disabled={!choice?.providerId} value={choice?.keyId ?? ""} onValueChange={(keyId) => setChoices((current) => ({ ...current, [row.name]: { providerId: choice!.providerId, keyId } }))}><SelectTrigger aria-label={row.name + " 的 Key 归属"}><SelectValue placeholder="确认 Key 归属"/></SelectTrigger><SelectContent><SelectItem value="__new">为此记录单独创建 Key</SelectItem>{keys.filter((key) => key.enabled && key.provider_id === choice?.providerId).map((key) => <SelectItem key={key.id} value={key.id}>{key.name} · {key.masked_secret}</SelectItem>)}</SelectContent></Select></Field>
       </div>}</td></tr>;
     })}</tbody></Table></div>}
-    <p>导出不执行迁移。停止所有 Gateway 进程后，由部署管理员执行 <code className="break-all">python -m deerflow_extension_model_routing.migrate_legacy apply legacy-model-migration.json --confirm-all-gateways-stopped</code>。已有 Key 的地址、凭据和修订号会在执行时复核。</p>
-    {!!preview?.batches.length && <div className="overflow-x-auto"><Table aria-label="迁移批次"><thead><tr><th>批次</th><th>执行时间</th><th>状态 / 回滚</th></tr></thead><tbody>{preview.batches.map((batch) => {
+    <details className="group rounded-xl border border-solid border-border-default">
+      <summary className="flex cursor-pointer list-none items-center gap-2 rounded-xl p-4 text-[13px] hover:bg-ghost-hover">
+        <ChevronRight size={16} className="shrink-0 group-open:rotate-90" aria-hidden="true"/>
+        <span>如何执行迁移</span>
+        <span className="ml-auto text-right text-secondary">导出只生成计划，执行前需要停服</span>
+      </summary>
+      <div className="flex min-w-0 flex-col gap-3 px-4 pb-4 text-[13px] leading-5 text-secondary">
+        <span>停止所有 Gateway 和相关模型进程后，由部署管理员执行。迁移时将复核已有 Key 的地址、凭据和修订号。</span>
+        <CodeBlock language="Shell" code="python -m deerflow_extension_model_routing.migrate_legacy apply legacy-model-migration.json --confirm-all-gateways-stopped"/>
+      </div>
+    </details>
+    {!!preview?.batches.length && <h2 className="mt-2 mb-0 text-[15px] font-medium">迁移批次</h2>}
+    {!!preview?.batches.length && <div className="min-w-0"><Table aria-label="迁移批次"><thead><tr><th>批次</th><th>执行时间</th><th>状态 / 回滚</th></tr></thead><tbody>{preview.batches.map((batch) => {
       const check = rollback?.id === batch.id ? rollback : undefined;
       return <tr key={batch.id}><td><code>{batch.id}</code></td><td>{new Date(batch.created_at).toLocaleString("zh-CN")}</td><td>{batch.rolled_back_at ? "已回滚" : <div className="max-w-[24rem] space-y-1 whitespace-normal">
         <div className="flex flex-wrap items-center gap-2"><span>已迁移</span><Button size="sm" disabled={rollback?.pending} onClick={() => void preflight(batch.id)}>检查回滚条件</Button></div>

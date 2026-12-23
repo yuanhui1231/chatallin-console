@@ -1,7 +1,7 @@
 /* Spacing, typography and sizing are based on the supplied CDS token scale. */
 :root {
-  --ds-font-sans: 'ChatAllIn Sans', 'Noto Sans SC', sans-serif;
-  --ds-font-serif: 'ChatAllIn Serif', 'Noto Sans SC', Georgia, serif;
+  --ds-font-sans: 'ChatAllIn Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Noto Sans SC', sans-serif;
+  --ds-font-serif: 'ChatAllIn Serif', Georgia, 'Times New Roman', 'PingFang SC', 'Noto Sans SC', serif;
   --ds-font-mono: 'ChatAllIn Mono', 'SFMono-Regular', Consolas, monospace;
   --ds-text-caption: .75rem;
   --ds-text-footnote: .8125rem;

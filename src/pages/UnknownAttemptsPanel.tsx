@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { Button, Table } from "../components/ui";
+import { CircleCheck, RefreshCw } from "lucide-react";
+import { Banner, Button, ConsoleCard, Table } from "../components/ui";
 
 export type UnknownAttempt = {
   attempt_id: string;
@@ -53,15 +54,25 @@ export function UnknownAttemptsPanel({ loadPage, keyName, modelName, formatTime,
   const loading = !page && !error;
   const status = loading ? "正在读取待核销记录…" : !page ? "" : page.attempts.length ? `第 ${cursors.length} 页，共显示 ${page.attempts.length} 条` : after ? "本页已没有待核销的尝试。" : "没有待核销的尝试。";
 
-  return <section aria-label="待核销请求" className="space-y-4">
-    <p>按尝试时间从早到晚显示，不受最近路由记录条数限制。结果未知的尝试仍占用并发名额；刷新可发现新进入队列的旧请求。</p>
-    <div className="flex flex-wrap items-center gap-2" role="group" aria-label="待核销分页">
-      <Button ref={refresh} size="sm" aria-disabled={busy || loading} onClick={() => { if (!busy && !loading) navigate([null]); }}>从最早刷新</Button>
-      <Button size="sm" aria-disabled={busy || loading || cursors.length === 1} onClick={() => { if (!busy && !loading && cursors.length > 1) navigate(cursors.slice(0, -1)); }}>上一页</Button>
-      <Button size="sm" aria-disabled={busy || !next} onClick={() => { if (!busy && next) navigate([...cursors, next]); }}>下一页</Button>
+  const empty = page && !page.attempts.length;
+  return <section aria-label="待核销请求" className="flex min-w-0 flex-col gap-4">
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="min-w-0 flex-[1_1_320px] text-[13px] leading-5 text-secondary">
+        按尝试时间从早到晚显示全部未知请求。仅在确认上游已终止后核销。
+      </div>
+      <div className="flex flex-wrap items-center gap-2" role="group" aria-label="待核销分页">
+        <Button ref={refresh} leftIcon={<RefreshCw size={14}/>} size="sm" aria-disabled={busy || loading} onClick={() => { if (!busy && !loading) navigate([null]); }}>从最早刷新</Button>
+        {(cursors.length > 1 || next) && <>
+          <Button size="sm" aria-disabled={busy || loading || cursors.length === 1} onClick={() => { if (!busy && !loading && cursors.length > 1) navigate(cursors.slice(0, -1)); }}>上一页</Button>
+          <Button size="sm" aria-disabled={busy || !next} onClick={() => { if (!busy && next) navigate([...cursors, next]); }}>下一页</Button>
+        </>}
+      </div>
     </div>
-    <p role="status">{status}</p>
-    {error && <div className="space-y-2"><p role="alert">{error}</p><Button size="sm" onClick={() => { refresh.current?.focus(); navigate(cursors); }}>重试本页</Button></div>}
+    {empty ? <ConsoleCard className="flex min-h-36 flex-col items-center justify-center gap-3 text-center">
+      <CircleCheck aria-hidden="true" size={24} strokeWidth={1.6} className="text-success"/>
+      <p className="m-0 text-sm font-medium" role="status">{status}</p>
+    </ConsoleCard> : <p className="m-0 text-[13px] text-secondary" role="status">{status}</p>}
+    {error && <Banner variant="danger" action={<Button size="sm" onClick={() => { refresh.current?.focus(); navigate(cursors); }}>重试本页</Button>}>{error}</Banner>}
     {!!page?.attempts.length && <Table role="table" aria-label="待核销尝试" className="max-md:block max-md:whitespace-normal! max-md:[&&_td]:h-auto! max-md:[&&_tbody_tr]:bg-none">
       <thead role="rowgroup" className="max-md:sr-only"><tr role="row"><th role="columnheader" scope="col">逻辑模型</th><th role="columnheader" scope="col">Key / 上游模型</th><th role="columnheader" scope="col">请求标识</th><th role="columnheader" scope="col">时间 / 原因</th><th role="columnheader" scope="col">操作</th></tr></thead>
       <tbody role="rowgroup" className="max-md:grid max-md:gap-2">{page.attempts.map((row) => <tr role="row" key={row.attempt_id} className="max-md:grid max-md:grid-cols-2 max-md:rounded-md max-md:border max-md:border-[var(--border-default)] max-md:[&>td]:min-w-0">

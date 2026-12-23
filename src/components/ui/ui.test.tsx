@@ -49,7 +49,7 @@ describe("design system interactions", () => {
   it("uses valid layered backgrounds for secondary hover and pressed states", () => {
     render(<Button>按钮</Button>);
     const button = screen.getByRole("button", { name: "按钮" });
-    expect(button.className).toContain("[&:hover:not(:disabled)]:bg-[linear-gradient(var(--ds-ghost-hover),var(--ds-ghost-hover))]");
+    expect(button.className).toContain("[&:hover:not(:disabled):not([aria-disabled=true])]:bg-[linear-gradient(var(--ds-ghost-hover),var(--ds-ghost-hover))]");
     expect(button.className).not.toContain("var(--ds-ghost-hover)),var(--ds-secondary-fill)");
   });
 
