@@ -241,6 +241,7 @@ it("saves the declared Binding output ceiling separately from its default", asyn
   await user.click(await screen.findByRole("tab", { name: "模型与绑定" }));
   await user.click(within(screen.getByRole("table", { name: "模型绑定" })).getByRole("button", { name: "编辑" }));
   const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.queryByRole("checkbox", { name: "模型原生联网搜索" })).toBeNull();
   const field = dialog.getByRole("spinbutton", { name: "输出能力上限（Token）" });
   await user.clear(field);
   await user.type(field, "512");
@@ -252,4 +253,35 @@ it("saves the declared Binding output ceiling separately from its default", asyn
   const call = fetchMock.mock.calls.find(([path]) => path.endsWith("/bindings/binding"));
   expect(call?.[1]?.method).toBe("PATCH");
   expect(JSON.parse(String(call?.[1]?.body))).toMatchObject({ revision: 4, output_ceiling: 512, context_budget: { window_tokens: 32768, overhead_tokens: 128 }, parameters: { max_tokens: 80 }, capabilities: ["future-capability", "tools", "image", "structured_streaming"] });
+});
+
+it.each([false, true])("toggles Responses search on a binding (initially enabled: %s)", async (enabled) => {
+  const data = {
+    ...catalog,
+    logical_models: [{ id: "model", name: "Routed model", protocol: "openai-responses", enabled: true, revision: 1, published: true }],
+    bindings: [{ id: "binding", key_id: "key", logical_model_id: "model", upstream_model_id: "example", display_name: "Example binding", enabled: true, revision: 4,
+      capabilities: enabled ? ["future", "tools", "streaming", "web_search"] : ["future"], parameters: {} }],
+  };
+  const fetchMock = vi.fn(async (path: string, _options?: RequestInit) => {
+    if (path.endsWith("/catalog")) return response(data);
+    if (path.endsWith("/endpoint-profiles")) return response({ profiles: [] });
+    if (path.endsWith("/attempts")) return response({ attempts: [] });
+    if (path.endsWith("/bindings/binding")) return response({ id: "binding", revision: 5 });
+    return response({}, 404);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  const user = userEvent.setup();
+  render(<ModelRoutingPage/>);
+  await user.click(await screen.findByRole("tab", { name: "模型与绑定" }));
+  await user.click(within(screen.getByRole("table", { name: "模型绑定" })).getByRole("button", { name: "编辑" }));
+  const dialog = within(screen.getByRole("dialog"));
+  const search = dialog.getByRole("checkbox", { name: "模型原生联网搜索" });
+  expect(search.getAttribute("aria-checked")).toBe(String(enabled));
+  await user.click(search);
+  await user.click(dialog.getByRole("button", { name: "确认" }));
+  const call = fetchMock.mock.calls.find(([path]) => path.endsWith("/bindings/binding"));
+  expect(call?.[1]?.method).toBe("PATCH");
+  expect(JSON.parse(String(call?.[1]?.body))).toMatchObject({
+    revision: 4, capabilities: enabled ? ["future", "tools", "streaming"] : ["future", "tools", "streaming", "web_search"],
+  });
 });

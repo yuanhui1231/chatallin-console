@@ -6,7 +6,7 @@ import { UnknownAttemptsPanel, type UnknownAttempt, type UnknownAttemptPage } fr
 type RecordBase = { id: string; revision: number; enabled: boolean };
 type Provider = RecordBase & { name: string; protocol: string; key_count: number; endpoint_profile: string | null; configured: boolean };
 type Key = RecordBase & { provider_id: string; name: string; masked_secret: string; credential_rejected?: boolean; endpoint_profile: string | null; max_concurrency: number; active_attempts: number; unknown_attempts: number; binding_count: number; priority: number; weight: number; quota_group_id: string | null; cooldown_until_epoch: number | null; created_at: string | null; last_used_at: string | null };
-type Model = RecordBase & { name: string; published: boolean; legacy_name?: string | null; default_binding_id?: string | null };
+type Model = RecordBase & { name: string; protocol?: string; published: boolean; legacy_name?: string | null; default_binding_id?: string | null };
 type ContextBudget = { window_tokens: number; overhead_tokens: number };
 type Binding = RecordBase & { key_id: string; logical_model_id: string; upstream_model_id: string; display_name: string; validation_state: string; capabilities: string[]; output_ceiling?: number | null; context_budget?: ContextBudget | null; priority?: number; weight?: number; parameters: { temperature?: number; max_tokens?: number } };
 type Attempt = UnknownAttempt & { state: string; is_retry: number };
@@ -21,7 +21,7 @@ const statusLabels: Record<string, string> = { verified: "验证成功", unverif
 const scopeLabels: Record<string, string> = { key: "Key", provider: "供应商", endpoint: "上游端点", binding: "模型绑定", quota_group: "共享额度组", unknown: "作用范围未知", request: "请求" };
 const executionLabels: Record<string, string> = { cancelled: "本地已取消", partial_response: "上游响应不完整", execution_unknown: "上游执行结果未知", provider_unavailable: "上游服务暂不可用" };
 const formatFailure = ({ failure_code, failure_scope }: Pick<UnknownAttempt, "failure_code" | "failure_scope">) => failure_code ? (executionLabels[failure_code] ?? statusLabels[failure_code] ?? failure_code) + (failure_scope ? " · " + (scopeLabels[failure_scope] ?? failure_scope) : "") : "原因未知";
-const bindingCapabilities = [["tools", "工具调用"], ["parallel_tools", "并行工具"], ["streaming", "流式"], ["image", "内嵌图片"], ["json_mode", "JSON 模式"], ["json_schema", "原生 JSON Schema"], ["structured_streaming", "结构化流式"]] as const;
+const bindingCapabilities = [["tools", "工具调用"], ["parallel_tools", "并行工具"], ["streaming", "流式"], ["image", "内嵌图片"], ["web_search", "模型原生联网搜索"], ["json_mode", "JSON 模式"], ["json_schema", "原生 JSON Schema"], ["structured_streaming", "结构化流式"]] as const;
 const time = (value: string | null) => value ? new Date(value).toLocaleString("zh-CN") : "未知";
 const enabled = (value: boolean) => <Badge variant={value ? "success" : "neutral"}>{value ? "已启用" : "已停用"}</Badge>;
 
@@ -56,11 +56,45 @@ async function loadUnknownAttempts(after: string | null, signal: AbortSignal) {
 }
 const checkMigrationRollback = (batchId: string) => request<RollbackCheck>(`/migration/${encodeURIComponent(batchId)}/rollback-check`);
 
-function Choice({ label, name, options, value }: { label: string; name: string; options: { id: string; name: string }[]; value?: string }) {
-  return <Field label={label} required><Select name={name} defaultValue={value ?? options[0]?.id} required><SelectTrigger><SelectValue placeholder="请选择"/></SelectTrigger><SelectContent>{options.map((item) => <SelectItem key={item.id} value={item.id}>{item.name}</SelectItem>)}</SelectContent></Select></Field>;
+function Choice({ label, name, options, value, onValueChange }: { onValueChange?: (id: string) => void; label: string; name: string; options: { id: string; name: string }[]; value?: string }) {
+  return <Field label={label} required><Select name={name} onValueChange={onValueChange} defaultValue={value ?? options[0]?.id} required><SelectTrigger><SelectValue placeholder="请选择"/></SelectTrigger><SelectContent>{options.map((item) => <SelectItem key={item.id} value={item.id}>{item.name}</SelectItem>)}</SelectContent></Select></Field>;
 }
 
 function ActionRow({ children }: { children: ReactNode }) { return <div className="flex flex-wrap gap-1.5">{children}</div>; }
+
+function BindingCapabilities({ models, binding, children }: { models: Model[]; binding?: Binding; children: ReactNode }) {
+  const [modelId, setModelId] = useState(binding?.logical_model_id ?? models[0]?.id);
+  const [flags, setFlags] = useState(() => new Set(binding?.capabilities));
+  const supportsSearch = models.find((model) => model.id === modelId)?.protocol === "openai-responses";
+
+  function toggle(flag: string, checked: boolean) {
+    const next = new Set(flags);
+    if (checked) {
+      next.add(flag);
+      if (flag === "web_search") next.add("tools").add("streaming");
+    } else {
+      next.delete(flag);
+      if (flag === "tools" || flag === "streaming") next.delete("web_search");
+    }
+    setFlags(next);
+  }
+
+  return <>
+    <Choice name="logical_model_id" label="逻辑模型" options={models} value={modelId} onValueChange={(id) => {
+      setModelId(id);
+      if (id !== modelId) toggle("web_search", false);
+    }}/>
+    {children}
+    <div className="flex flex-wrap gap-3">
+      {bindingCapabilities.map(([flag, label]) => (flag !== "web_search" || supportsSearch) && (
+        <label key={flag} className="inline-flex items-center gap-1.5">
+          <Checkbox name={flag} checked={flags.has(flag)} onCheckedChange={(checked) => toggle(flag, checked === true)}/>{label}
+        </label>
+      ))}
+    </div>
+    {supportsSearch && <p>仅在上游支持时开启原生联网搜索。开启后将同时启用流式和工具调用，聊天优先使用原生搜索，也可调用已授权的平台搜索。</p>}
+  </>;
+}
 
 function DialogError({ failure }: { failure: DialogFailure }) {
   const message = useRef<HTMLParagraphElement>(null);
@@ -286,7 +320,7 @@ export function ModelRoutingPage() {
         {edit.action === "save" && edit.resource === "providers" && profiles.length > 0 && <Choice name="endpoint_profile" label="地址模板" options={item && "endpoint_profile" in item && !item.endpoint_profile ? [{ id: "__keep", name: "保留原部署配置" }, ...profiles] : profiles} value={item && "endpoint_profile" in item ? item.endpoint_profile ?? "__keep" : undefined}/>}
         {edit.action === "save" && edit.resource === "keys" && <>{!item && <><Choice name="provider_id" label="所属供应商" options={data.providers}/><Field label="共享额度组" hint="共用账号或项目额度的 Key 必须使用同一组。"><Input name="quota_group_id"/></Field></>}<Choice name="endpoint_profile" label="地址模板" options={[{ id: "__inherit", name: "继承供应商" }, ...profiles]} value={item && "active_attempts" in item ? item.endpoint_profile ?? "__inherit" : "__inherit"}/><div className="grid grid-cols-3 gap-2">{([["max_concurrency", "并发上限", 1], ["priority", "优先级", 0], ["weight", "权重", 1]] as const).map(([name, label, initial]) => <Field key={name} label={label}><Input required type="number" name={name} min={name === "priority" ? -10000 : 1} max={10000} defaultValue={item && "active_attempts" in item ? item[name] : initial}/></Field>)}</div></>}
         {(edit.action === "rotate" || (edit.action === "save" && edit.resource === "keys" && !item)) && <Field label="API Key" required hint="完整密钥只会通过此表单提交，不会再显示。"><Input required type="password" name="secret" autoComplete="new-password"/></Field>}
-        {edit.action === "save" && edit.resource === "bindings" && <>{!item && <Choice name="key_id" label="所属 Key" options={edit.key ? [edit.key] : data.keys} value={edit.key?.id}/>}<Choice name="logical_model_id" label="逻辑模型" options={data.logical_models} value={item && "logical_model_id" in item ? item.logical_model_id : undefined}/>{edit.key && candidates[edit.key.id]?.length > 0 && <Choice name="candidate" label="同步候选" options={[{ id: "__manual", name: "手动输入" }, ...candidates[edit.key.id].map((id) => ({ id, name: id }))]}/>}<Field label="上游模型 ID"><Input name="upstream_model_id" defaultValue={item && "upstream_model_id" in item ? item.upstream_model_id : ""}/></Field><Field label="显示名称" required><Input required name="display_name" defaultValue={item && "display_name" in item ? item.display_name : ""}/></Field><div className="flex flex-wrap gap-3">{bindingCapabilities.map(([flag, label]) => <label key={flag} className="inline-flex items-center gap-1.5"><Checkbox name={flag} defaultChecked={Boolean(item && "capabilities" in item && item.capabilities.includes(flag))}/>{label}</label>)}</div><div className="grid grid-cols-2 gap-2"><Field label="温度"><Input name="temperature" type="number" min="0" max="2" step="any" defaultValue={item && "parameters" in item ? item.parameters.temperature : undefined}/></Field><Field label="默认输出 Token"><Input name="max_tokens" type="number" min="1" max="1000000" defaultValue={item && "parameters" in item ? item.parameters.max_tokens : undefined}/></Field></div><Field label="输出能力上限（Token）" hint="根据供应商文档填写，留空表示未声明。默认输出不能超过此上限。"><Input name="output_ceiling" type="number" min="1" max="1000000" defaultValue={item && "capabilities" in item ? item.output_ceiling ?? undefined : undefined}/></Field></>}
+        {edit.action === "save" && edit.resource === "bindings" && <>{!item && <Choice name="key_id" label="所属 Key" options={edit.key ? [edit.key] : data.keys} value={edit.key?.id}/>}<BindingCapabilities models={data.logical_models} binding={item && "capabilities" in item ? item : undefined}>{edit.key && candidates[edit.key.id]?.length > 0 && <Choice name="candidate" label="同步候选" options={[{ id: "__manual", name: "手动输入" }, ...candidates[edit.key.id].map((id) => ({ id, name: id }))]}/>}<Field label="上游模型 ID"><Input name="upstream_model_id" defaultValue={item && "upstream_model_id" in item ? item.upstream_model_id : ""}/></Field><Field label="显示名称" required><Input required name="display_name" defaultValue={item && "display_name" in item ? item.display_name : ""}/></Field></BindingCapabilities><div className="grid grid-cols-2 gap-2"><Field label="温度"><Input name="temperature" type="number" min="0" max="2" step="any" defaultValue={item && "parameters" in item ? item.parameters.temperature : undefined}/></Field><Field label="默认输出 Token"><Input name="max_tokens" type="number" min="1" max="1000000" defaultValue={item && "parameters" in item ? item.parameters.max_tokens : undefined}/></Field></div><Field label="输出能力上限（Token）" hint="根据供应商文档填写，留空表示未声明。默认输出不能超过此上限。"><Input name="output_ceiling" type="number" min="1" max="1000000" defaultValue={item && "capabilities" in item ? item.output_ceiling ?? undefined : undefined}/></Field></>}
         {edit.action === "save" && edit.resource === "bindings" && <div className="grid gap-2 sm:grid-cols-2"><Field label="上下文上限（Token）" hint="仅在已确认上游的文本预算规则时填写。"><Input name="context_window_tokens" type="number" min="1" max="16000000" defaultValue={savedBudget?.window_tokens}/></Field><Field label="协议预留（Token）" hint="填写上游模板等固定开销。两项均留空表示不声明预算。"><Input name="context_overhead_tokens" type="number" min="0" max="15999999" defaultValue={savedBudget?.overhead_tokens}/></Field></div>}
         {dialogFailure && <DialogError failure={dialogFailure}/>}
         <ActionRow><Button disabled={busy} onClick={closeAction}>取消</Button>{dialogFailure?.conflict && <Button variant="secondary" disabled={busy} onClick={() => void discardAndRefresh()}>放弃草稿并刷新目录</Button>}<Button variant={edit.action === "delete" ? "danger" : "primary"} type="submit" loading={busy} disabled={dialogFailure?.conflict}>确认</Button></ActionRow>
