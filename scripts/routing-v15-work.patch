@@ -1,0 +1,227 @@
+--- a/backend/app/cloud_agent/tools.py
++++ b/backend/app/cloud_agent/tools.py
+@@ -6,7 +6,7 @@
+ import json
+ import re
+ from collections.abc import Awaitable, Callable
+-from contextlib import AbstractAsyncContextManager
++from contextlib import AbstractAsyncContextManager, asynccontextmanager
+ from pathlib import Path, PurePosixPath
+ from typing import Literal
+ 
+@@ -492,6 +492,12 @@
+     return {"success": success, "contentItems": [{"type": "inputText", "text": text}]}
+ 
+ 
++# Directory listings perform pending transfer cleanup. Keep them exclusive.
++# Search must not see temporary transfer frames created by large file reads.
++_SHARED_READS = frozenset({"workspace_read", "workspace_search"})
++_READ_LIMIT = 4
++
++
+ class WorkspaceTools:
+     def __init__(
+         self,
+@@ -529,6 +535,8 @@
+         self.office_guides = office_guides
+         self.extensions = {tool.name: tool() for tool in _WORKSPACE_EXTENSIONS}
+         self._serial = asyncio.Lock()
++        self._slots = asyncio.Semaphore(_READ_LIMIT)
++        self._active: dict[str, str] = {}
+         self._scoped_threads = {thread_id}
+         self._receipts: dict[str, tuple[str, JsonObject]] = {}
+         self._retired: set[str] = set()
+@@ -552,6 +560,26 @@
+ 
+     def admits_thread(self, thread: str) -> bool:
+         return thread in self._scoped_threads
++
++    @asynccontextmanager
++    async def _access(self, name: str, call_id: str):
++        # FIFO admission: a waiting writer blocks later readers. Duplicate IDs
++        # wait for a settled receipt, including cancellation and uncertainty.
++        acquired = 0
++        try:
++            async with self._serial:
++                shared = name in _SHARED_READS and call_id not in self._active and all(tool == name for tool in self._active.values())
++                for _ in range(1 if shared else _READ_LIMIT):
++                    await self._slots.acquire()
++                    acquired += 1
++                self._active[call_id] = name
++            try:
++                yield
++            finally:
++                del self._active[call_id]
++        finally:
++            for _ in range(acquired):
++                self._slots.release()
+ 
+     async def __call__(self, method: str, params: JsonObject) -> JsonObject:
+         name = params.get("tool")
+@@ -570,7 +598,7 @@
+         if not isinstance(call_id, str) or not 0 < len(call_id) <= 200:
+             return tool_output("Tool call identity is missing.", success=False)
+         fingerprint = hashlib.sha256(json.dumps([name, params.get("arguments")], sort_keys=True).encode()).hexdigest()
+-        async with self._serial:
++        async with self._access(name, call_id):
+             if call_id in self._retired:
+                 return tool_output("The original result is no longer cached. Verify the workspace before proceeding.", success=False)
+             if prior := self._receipts.get(call_id):
+@@ -584,7 +612,7 @@
+             uncertain = tool_output("The outcome of this tool call is uncertain.", success=False)
+             # Evict large results without ever re-executing a retired call.
+             if len(self._receipts) >= 128:
+-                oldest = next(iter(self._receipts))
++                oldest = next(key for key in self._receipts if key not in self._active)
+                 self._retired.add(oldest)
+                 del self._receipts[oldest]
+             self._receipts[call_id] = (fingerprint, uncertain)
+@@ -650,7 +678,7 @@
+             if self.use is not None:
+                 async with self.use() as session:
+                     result = await self._run(session, name, args)
+-                    # The dynamic tool still owns the session and serialization lock here.
++                    # The dynamic tool still owns exclusive access to the session for mutations.
+                     # After it returns, a native completion observer may no longer hold a lease.
+                     if (
+                         self.checkpoint
+--- a/backend/app/gateway/desktop_inference.py
++++ b/backend/app/gateway/desktop_inference.py
+@@ -296,7 +296,8 @@
+             base.add("web_search")
+         if required:
+             _require(any(base | required <= flags for flags in combinations), "No binding supports the requested output format")
+-        if self.parallel_tools and any(t.get("type") == "function" for t in self.tools):
++        parallel = self.parallel_tools if self.parallel_tools is not None else self.cloud_agent
++        if parallel and self.tool_choice != "none" and any(t.get("type") == "function" for t in self.tools):
+             if any(base | required | {"parallel_tools"} <= flags for flags in combinations):
+                 required.add("parallel_tools")
+         return frozenset(required)
+@@ -963,7 +964,25 @@
+         portable = [*portable, SystemMessage(content=ANSWER_INSTRUCTIONS)]
+         bound = model
+     else:
+-        bound = model.bind_tools(wrapped_tools, tool_choice=choice) if wrapped_tools else model
++        tool_options = {}
++        route = request.resolved_model.managed if request.resolved_model else None
++        if wrapped_tools and route and route.response_options:
++            tool_options["parallel_tool_calls"] = "parallel_tools" in request.required_response_options()
++        bound = model.bind_tools(wrapped_tools, tool_choice=choice, **tool_options) if wrapped_tools else model
++    if request.output_format and not native_responses:
++        # Responses flattens the descriptor; Chat Completions nests it.
++        # Keep JSON output opt-in even on bindings offering both modes.
++        request.required_response_options()
++        fmt = request.output_format
++        if fmt["type"] == "json_schema":
++            fmt = {"type": "json_schema", "json_schema": {k: v for k, v in fmt.items() if k != "type"}}
++        # The SDK's auto-parser rejects ordinary (non-strict) tools. Send the
++        # validated format through the regular chat stream, keeping thinking
++        # parameters. The portable router validates its own options first.
++        if isinstance(model, BaseChatOpenAI):
++            bound = bound.bind(extra_body={**(model.extra_body or {}), "response_format": fmt})
++        else:
++            bound = bound.bind(response_format=fmt)
+     messages = _attach_tool_audio(portable) if request.has_audio else portable
+     if request.has_images and not native_responses:
+         messages = _attach_tool_images(messages)
+--- a/backend/app/gateway/inference_models.py
++++ b/backend/app/gateway/inference_models.py
+@@ -61,7 +61,7 @@
+         or (route.dispatch is not None and not callable(route.dispatch))
+         or any(callback is not None and (route.dispatch is None or not callable(callback)) for callback in (route.work_stream_dispatch, route.desktop_stream_dispatch, route.web_chat_stream_dispatch))
+         or not isinstance(route.response_options, frozenset)
+-        or (route.response_options and (not route.native_responses or not callable(route.dispatch)))
++        or (route.response_options and not callable(route.dispatch))
+         or any(not isinstance(options, frozenset) or not options <= {"tools", "image", "web_search", "parallel_tools", "json_mode", "json_schema", "structured_streaming"} for options in route.response_options)
+         or type(route.supports_web_search) is not bool
+         or type(route.supports_web_search_with_images) is not bool
+--- a/backend/packages/extension-api/deerflow_extension_api/contracts.py
++++ b/backend/packages/extension-api/deerflow_extension_api/contracts.py
+@@ -242,7 +242,7 @@
+     # Vision and search may be implemented by disjoint sets of upstreams.
+     supports_web_search_with_images: bool = False
+     # Per-binding capability combinations, with no provider or Key identities.
+-    # Opted-in native dispatchers accept required_response_options and enforce
++    # Opted-in dispatchers accept required_response_options and enforce
+     # them again for each reservation, including all retries.
+     response_options: frozenset[frozenset[str]] = frozenset()
+ 
+--- a/examples/deerflow-extension-model-routing/deerflow_extension_model_routing/adapter.py
++++ b/examples/deerflow-extension-model-routing/deerflow_extension_model_routing/adapter.py
+@@ -121,7 +121,7 @@
+         def dispatch(*, model_overrides, observe_http, send, stream, requires_tools, requires_image, effort, provider_session, requires_web_search=False, required_response_options=frozenset(), codex_stream=False, web_chat_stream=False, work_stream=False):
+             bound = replace(self, template=template, expected_targets=snapshot.targets, observe_http=observe_http)
+             model = RoutedChatModel(route=bound, sampling=_sampling(model_overrides), cache=False, codex_stream=codex_stream, web_chat_stream=web_chat_stream, work_stream=work_stream)
+-            if required_response_options and (not template or not template.native or not required_response_options <= {"parallel_tools", "json_mode", "json_schema", "structured_streaming"}):
++            if required_response_options and (not required_response_options <= {"parallel_tools", "json_mode", "json_schema", "structured_streaming"}):
+                 raise ChatModelError("routing_incompatible")
+             if template is None:
+                 # Preserve the portable route's full history, schema and byte
+@@ -161,7 +161,7 @@
+             reasoning=template.reasoning.model_dump(exclude_none=True) if template else None,
+             max_request_bytes=template.max_request_bytes if template else None,
+             native_responses=bool(template and template.native),
+-            response_options=snapshot.response_options if template and template.native else frozenset(),
++            response_options=snapshot.response_options,
+             supports_web_search=bool(template and template.native and snapshot.supports_web_search),
+             supports_web_search_with_images=bool(template and template.native and template.supports_vision and snapshot.supports_web_search_with_images),
+             split_inline_thinking=bool(template and template.protocol == "deepseek-chat"),
+@@ -440,8 +440,7 @@
+     if options.get("parallel_tool_calls") is not False and options.get("tools"):
+         required.add("parallel_tools")
+     if "response_format" in options:
+-        if options.get("tools"):
+-            raise ChatModelError("routing_unsupported_structured_tools")
++        # The same reservation must satisfy the tool and output requirements.
+         required.add(_structured_capability(options["response_format"]))
+         if stream:
+             required.add("structured_streaming")
+@@ -488,6 +487,16 @@
+     raise ChatModelError("routing_unsupported_image")
+ 
+ 
++def _wire_options(options, model):
++    # Only called after _requirements validates all keys and the JSON schema.
++    # Do not use the SDK auto-parser: normal Work function tools are non-strict.
++    if "response_format" not in options:
++        return options
++    wire = dict(options)
++    wire["extra_body"] = {**(model.extra_body or {}), "response_format": wire.pop("response_format")}
++    return wire
++
++
+ def _structured_capability(response_format: object) -> str:
+     if not isinstance(response_format, dict):
+         raise ChatModelError("routing_invalid_response_format")
+@@ -753,7 +762,7 @@
+                     sdk = RoutedOpenAI(completion=completion, api_key=dispatch.credential, base_url=endpoint, http_client=client, timeout=_TIMEOUT, max_retries=0, organization="", project="")
+                     model = ChatOpenAI(model=attempt.upstream_model_id, client=sdk.chat.completions, root_client=sdk, async_client=object(), use_responses_api=False, **(parameters | self.sampling))
+                     if stream:
+-                        with closing(model._stream(messages, stop, run_manager, stream_usage=profile in self.route.stream_usage_profiles, **options)) as chunks:
++                        with closing(model._stream(messages, stop, run_manager, stream_usage=profile in self.route.stream_usage_profiles, **_wire_options(options, model))) as chunks:
+                             for chunk in chunks:
+                                 completion.observe_finish((chunk.generation_info or {}).get("finish_reason"))
+                                 receipt.observe(chunk)
+@@ -762,7 +771,7 @@
+                         if not completion.confirmed:
+                             raise ChatModelError("routing_incomplete_stream")
+                     else:
+-                        result = model._generate(messages, stop, run_manager, **options)
++                        result = model._generate(messages, stop, run_manager, **_wire_options(options, model))
+                 if not stream:
+                     receipt.observe(result)
+                 store.finish(attempt.attempt_id, "completed", usage=receipt.value)
+@@ -791,11 +800,11 @@
+ 
+         async def send(model):
+             if stream:
+-                async with aclosing(model._astream(messages, stop, run_manager, **options)) as chunks:
++                async with aclosing(model._astream(messages, stop, run_manager, **_wire_options(options, model))) as chunks:
+                     async for chunk in chunks:
+                         yield chunk
+             else:
+-                yield await model._agenerate(messages, stop, run_manager, **options)
++                yield await model._agenerate(messages, stop, run_manager, **_wire_options(options, model))
+ 
+         async with aclosing(self._adispatch(required, send, stream=stream, codex_stream=self.codex_stream)) as results:
+             async for result in results:

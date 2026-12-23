@@ -1,0 +1,40 @@
+--- a/examples/deerflow-extension-model-routing/deerflow_extension_model_routing/public_endpoints.py
++++ b/examples/deerflow-extension-model-routing/deerflow_extension_model_routing/public_endpoints.py
+@@ -4,6 +4,7 @@
+ 
+ import asyncio
+ import ipaddress
++import os
+ import re
+ from urllib.parse import urlsplit
+ 
+@@ -62,6 +63,20 @@
+     """No public destination could be authorized before connecting."""
+ 
+ 
++def _provider_addresses(host: str):
++    if os.environ.get("CHATALLIN_ROUTING_DNS") != "synthetic-alidns":
++        return resolve_public_addresses(host)
++
++    # Operator opt-in. Only a wholly synthetic DNS result prompts a second
++    # lookup. Pass the hostname alone, then use the usual public-IP checks.
++    try:
++        from deerflow_extension_web_preview.dns import resolve_synthetic_dns
++
++        return resolve_public_addresses(host, resolver=resolve_synthetic_dns)
++    except (ImportError, httpx.HTTPError, TypeError, KeyError, RecursionError):
++        raise ValueError("Provider DNS unavailable") from None
++
++
+ def _pin(request: httpx.Request) -> httpx.Request:
+     # These transports are scoped to one attempt or metadata page. The original
+     # URL is checked by BoundDispatch before this last, transport-only rewrite.
+@@ -69,7 +84,7 @@
+     try:
+         if request.url.scheme != "https":
+             raise ValueError
+-        addresses = resolve_public_addresses(host)
++        addresses = _provider_addresses(host)
+         if not addresses or any(_unsupported_ip(ip) for ip in addresses):
+             raise ValueError
+     except (OSError, ValueError):

@@ -1,0 +1,371 @@
+--- a/examples/deerflow-extension-model-routing/deerflow_extension_model_routing/__init__.py
++++ b/examples/deerflow-extension-model-routing/deerflow_extension_model_routing/__init__.py
+@@ -35,7 +35,7 @@
+     from .http11 import ensure_supported_transport
+     from .leases import RoutingLeaseService
+     from .migration import GatewayMigrationFence, LegacyMigration
+-    from .profiles import load_profiles
++    from .profiles import STATELESS_RESPONSES, load_profiles
+     from .protocols.catalog import DEFAULT, presets
+     from .store import LogicalModel, RoutingStore, StorageUnavailable
+ 
+@@ -186,6 +186,7 @@
+             quota_codes_by_profile=quota_policies,
+             credential_signatures=MappingProxyType(signatures),
+             stream_usage_profiles=stream_usage_profiles,
++            builtin_responses=inference_profile == STATELESS_RESPONSES,
+             template=templates[inference_profile] if inference_profile is not None else None,
+             model_access_codes_by_profile=MappingProxyType(model_access_codes_by_profile),
+             **options,
+--- a/examples/deerflow-extension-model-routing/deerflow_extension_model_routing/adapter.py
++++ b/examples/deerflow-extension-model-routing/deerflow_extension_model_routing/adapter.py
+@@ -24,6 +24,7 @@
+ from pydantic import Field
+ 
+ from .billing import Usage
++from .efforts import resolve_profile
+ from .context_budget import input_byte_bound
+ from .http11 import BoundDispatch, RoutingAsyncHTTP11Transport, RoutingHTTP11Transport, _drain_after_cancellation, _finish_outcome
+ from .leases import maintain_handoff, maintain_handoff_async
+@@ -66,6 +67,7 @@
+     observe_http: Callable[[httpx.AsyncClient], None] | None = field(default=None, repr=False)
+ 
+     template: InferenceProfile | None = field(default=None, repr=False)
++    builtin_responses: bool = False
+     public_providers: frozenset[str] = frozenset()
+     provider_protocols: Mapping[str, str] = field(default_factory=dict)
+     work_stream_timeout_seconds: float | None = None
+@@ -100,7 +102,7 @@
+             )
+             for target in snapshot.targets
+         ]
+-        template = self.template
++        template = resolve_profile(self.template, self.builtin_responses, (target.upstream_model_id for target in snapshot.targets), snapshot.default_effort)
+         # Keep the original portable route identity byte-for-byte unchanged.
+         material = [self.resource_path, self.logical_id, destinations]
+         # A protocol is immutable and its wire path is determined by this
+@@ -113,11 +115,11 @@
+         identity = json.dumps(material, separators=(",", ":"), sort_keys=True)
+ 
+         def create(*, model_overrides, observe_http):
+-            bound = replace(self, expected_targets=snapshot.targets, observe_http=observe_http)
++            bound = replace(self, template=template, expected_targets=snapshot.targets, observe_http=observe_http)
+             return create_model(bound, model_overrides=model_overrides)
+ 
+         def dispatch(*, model_overrides, observe_http, send, stream, requires_tools, requires_image, effort, provider_session, requires_web_search=False, codex_stream=False, web_chat_stream=False, work_stream=False):
+-            bound = replace(self, expected_targets=snapshot.targets, observe_http=observe_http)
++            bound = replace(self, template=template, expected_targets=snapshot.targets, observe_http=observe_http)
+             model = RoutedChatModel(route=bound, sampling=_sampling(model_overrides), cache=False, codex_stream=codex_stream, web_chat_stream=web_chat_stream, work_stream=work_stream)
+             if template is None:
+                 # Preserve the portable route's full history, schema and byte
+--- a/examples/deerflow-extension-model-routing/deerflow_extension_model_routing/admin.py
++++ b/examples/deerflow-extension-model-routing/deerflow_extension_model_routing/admin.py
+@@ -16,6 +16,7 @@
+ from . import billing, management
+ from .adapter import Route, create_model
+ from .discovery import discover_models
++from .efforts import PRESETS, DefaultChange
+ from .migration import LegacyMigration
+ from .profiles import STATELESS_RESPONSES, InferenceProfile
+ from .protocols.catalog import DEFAULT, PROTOCOLS, InvalidProtocol, protocol
+@@ -116,6 +117,7 @@
+ 
+ 
+ class LogicalUpdate(_Input):
++    default_effort: Text | None = None
+     revision: Revision
+     name: Text | None = None
+     enabled: StrictBool | None = None
+@@ -142,11 +144,14 @@
+ 
+ 
+ class BindingCreate(InitialBinding):
++    default_effort: Text | None = None
++    model_revision: Revision | None = None
+     multiplier: billing.Multiplier | None = None
+     logical_model_id: RecordID
+ 
+ 
+ class LogicalCreate(_Input):
++    default_effort: Text | None = None
+     multiplier: billing.Multiplier = "1"
+     name: Text
+     inference_profile: Text | None = None
+@@ -154,6 +159,8 @@
+ 
+ 
+ class BindingUpdate(_Input):
++    default_effort: Text | None = None
++    model_revision: Revision | None = None
+     revision: Revision
+     logical_model_id: RecordID | None = None
+     display_name: Text | None = None
+@@ -295,6 +302,11 @@
+             if choices and choices != {DEFAULT} and model["inference_profile"] is None:
+                 model["protocol"] = next(iter(choices)) if len(choices) == 1 else "per-binding"
+             model["published"] = bool(model["published"]) or model["id"] in logical_models or model["legacy_name"] is not None or model["public_name"] is not None
++        snapshot["effort_presets"] = PRESETS
++        snapshot["profile_efforts"] = {
++            name: {"values": value.reasoning.effort.values, "default": value.reasoning.effort.default}
++            for name, value in templates.items() if value.reasoning.effort
++        }
+         snapshot["inference_profiles"] = [{"id": name, "protocol": value.protocol, "context_window": value.context_window, "max_tokens": value.max_tokens, "supports_vision": value.supports_vision} for name, value in templates.items()]
+         response.headers["Cache-Control"] = "no-store"
+         return snapshot
+@@ -415,17 +427,26 @@
+             store.set_model_display(body.model_ids, body.default_model_id, body.revision, logical_ids=logical_models, providers=available, profiles=endpoint_profiles)
+         return Response(status_code=204)
+ 
++    def with_effort(changes, binding=False):
++        effort = changes.pop("default_effort", None)
++        revision = changes.pop("model_revision", None)
++        if effort is not None:
++            if binding and (revision is None or not changes.get("logical_model_id")):
++                raise ValueError("A binding must identify the reviewed model revision")
++            changes["effort_change"] = DefaultChange(effort, templates, revision)
++        return changes
++
+     @router.post("/models", status_code=201)
+     def create_logical_model(body: LogicalCreate) -> dict:
+         with _mutation():
+             if body.inference_profile is not None and body.inference_profile not in templates:
+                 raise ValueError("Unregistered inference profile")
+-            return {"id": store.create_logical_model(body.name, multiplier=body.multiplier, published=True, inference_profile=body.inference_profile, first_binding=body.first_binding.settings() if body.first_binding else None), "revision": 1}
++            return {"id": store.create_logical_model(body.name, multiplier=body.multiplier, published=True, inference_profile=body.inference_profile, first_binding=body.first_binding.settings() if body.first_binding else None, **with_effort({"default_effort": body.default_effort})), "revision": 1}
+ 
+     @router.patch("/models/{logical_id}")
+     def update_model(logical_id: RoutingID, update: LogicalUpdate) -> dict:
+         with _mutation("routing_model_conflict"):
+-            store.update_logical_model(logical_id, update.revision, clear_default="default_binding_id" in update.model_fields_set and update.default_binding_id is None, **_changes(update))
++            store.update_logical_model(logical_id, update.revision, clear_default="default_binding_id" in update.model_fields_set and update.default_binding_id is None, **with_effort(_changes(update)))
+         return {"logical_model_id": logical_id, "enabled": update.enabled, "revision": update.revision + 1}
+ 
+     @router.delete("/models/{logical_id}", status_code=204)
+@@ -447,7 +468,7 @@
+     @router.post("/bindings", status_code=201)
+     def create_binding(body: BindingCreate) -> dict:
+         with _mutation():
+-            item = store.create_binding(**body.settings())
++            item = store.create_binding(**with_effort(body.settings(), binding=True))
+         return {"id": item, "revision": body.restore.revision + 1 if body.restore else 1}
+ 
+     @router.patch("/bindings/{binding_id}")
+@@ -461,7 +482,7 @@
+                 body.revision,
+                 clear_output_ceiling="output_ceiling" in body.model_fields_set and body.output_ceiling is None,
+                 clear_context_budget="context_budget" in body.model_fields_set and body.context_budget is None,
+-                **changes,
++                **with_effort(changes, binding=True),
+             )
+         return {"id": binding_id, "revision": body.revision + 1}
+ 
+--- /dev/null
++++ b/examples/deerflow-extension-model-routing/deerflow_extension_model_routing/efforts.py
+@@ -0,0 +1,76 @@
++"""Reasoning defaults for the logical model, shared by all its bindings."""
++
++import re
++from dataclasses import dataclass
++
++from deerflow.config.model_config import ReasoningCapabilities
++
++from .profiles import STATELESS_RESPONSES, InferenceProfile
++
++# https://developers.openai.com/api/docs/guides/deployment-checklist#set-up-reasoningeffort
++# Only the generic Responses profile uses the upstream model lookup. Explicit
++# operator profiles retain their own vocabulary, aliases, dialect and limits.
++_BASE = ("low", "medium", "high", "xhigh")
++_SIX = (*_BASE, "max")
++PRESETS = {
++    **{name: _SIX for name in ("gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol")},
++    **{name: ("none", *_SIX) for name in ("gpt-6.1-terra", "gpt-6-luna")},
++    **{name: ("none", *_BASE) for name in ("gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano")},
++}
++
++
++def common_levels(ids):
++    shared = None
++    for model in ids:
++        name = re.sub(r"-(?:20\d\d-\d\d-\d\d|20\d{6})$", "", model.lower().removeprefix("openai/"))
++        levels = PRESETS.get(name, ())
++        shared = levels if shared is None else tuple(level for level in shared if level in levels)
++        if not shared:
++            break
++    return shared or ()
++
++
++def resolve_profile(template: InferenceProfile | None, builtin: bool, ids, default: str | None):
++    if template is None:
++        return None
++    reasoning = template.reasoning
++    if builtin:
++        levels = common_levels(ids)
++        if not levels:
++            return template
++        optional = "none" in levels
++        reasoning = ReasoningCapabilities(
++            thinking="optional" if optional else "required",
++            on_disable_request="keep_enabled" if optional else "reject",
++            dialect="none",
++            effort={"values": list(levels), "default": "medium"},
++        )
++    if reasoning.effort and default in reasoning.effort.values:
++        effort = reasoning.effort.model_copy(update={"default": default})
++        reasoning = reasoning.model_copy(update={"effort": effort})
++    return template.model_copy(update={"reasoning": reasoning})
++
++
++@dataclass(frozen=True)
++class DefaultChange:
++    value: str
++    profiles: dict
++    revision: int | None = None
++
++    def save(self, db, model_id):
++        from .store import Conflict
++
++        if self.revision is not None:
++            if db.execute("UPDATE logical_models SET revision = revision + 1 WHERE id = ? AND revision = ? AND deleted = 0", (model_id, self.revision)).rowcount != 1:
++                raise Conflict("Model changed")
++        key = "effort:" + model_id
++        if self.value == "auto":
++            db.execute("DELETE FROM metadata WHERE name = ?", (key,))
++            return
++        profile_id = db.execute("SELECT inference_profile FROM logical_models WHERE id = ?", (model_id,)).fetchone()[0]
++        ids = (r[0] for r in db.execute("SELECT upstream_model_id FROM bindings WHERE logical_model_id = ? AND deleted = 0", (model_id,)))
++        profile = resolve_profile(self.profiles.get(profile_id), profile_id == STATELESS_RESPONSES, ids, None)
++        effort = profile.reasoning.effort if profile else None
++        if not effort or self.value not in effort.values:
++            raise ValueError("Invalid reasoning default")
++        db.execute("INSERT OR REPLACE INTO metadata (name, value) VALUES (?, ?)", (key, self.value.encode()))
+--- a/examples/deerflow-extension-model-routing/deerflow_extension_model_routing/store.py
++++ b/examples/deerflow-extension-model-routing/deerflow_extension_model_routing/store.py
+@@ -215,6 +215,7 @@
+     context_window: int | None
+     max_output_tokens: int | None
+     default_output_tokens: int | None
++    default_effort: str | None = None
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+@@ -739,10 +740,13 @@
+         }
+         with self._transaction(read_only=True) as db:
+             snapshot = {name: [dict(row) for row in db.execute(query, (*args, now) if name == "keys" else ())] for name, query in queries.items()}
++            defaults = dict(db.execute("SELECT substr(name,8), CAST(value AS TEXT) FROM metadata WHERE name GLOB 'effort:*'"))
+         for records in snapshot.values():
+             for row in records:
+                 row["enabled"] = bool(row["enabled"])
+         for row in snapshot["logical_models"]:
++            if row["id"] in defaults:
++                row["default_effort"] = defaults[row["id"]]
+             row.pop("deleted")
+             row["is_default"] = bool(row["is_default"])
+         for row in snapshot["keys"]:
+@@ -860,7 +864,7 @@
+         masked = f"{secret[:6]}...{secret[-4:]}" if len(secret) >= 15 else "********"
+         return masked, self._cipher.encrypt(secret.encode("ascii"))
+ 
+-    def create_logical_model(self, name: str, *, multiplier: str = "1", published: bool = False, public_name: str | None = None, inference_profile: str | None = None, first_binding: dict | None = None) -> str:
++    def create_logical_model(self, name: str, *, multiplier: str = "1", published: bool = False, public_name: str | None = None, inference_profile: str | None = None, first_binding: dict | None = None, effort_change=None) -> str:
+         # Only the offline importer can claim an existing public name. Never
+         # publish a second routing:<id> alias or recycle a tombstoned name.
+         if public_name is not None and (published or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", _text(public_name))):
+@@ -875,6 +879,8 @@
+             billing.save_factor(db, logical_id, multiplier)
+             if first_binding is not None:
+                 self._add_binding(db, logical_model_id=logical_id, **first_binding)
++            if effort_change:
++                effort_change.save(db, logical_id)
+         return logical_id
+ 
+     def check_profiles(self, profiles: frozenset[str]) -> None:
+@@ -903,9 +909,10 @@
+         output_ceiling: int | None = None,
+         context_budget: dict | None = None,
+         restore: tuple[str, int] | None = None,
++        effort_change=None,
+     ) -> str:
+         with self._transaction() as db:
+-            return self._add_binding(
++            binding_id = self._add_binding(
+                 db,
+                 key_id,
+                 logical_model_id,
+@@ -920,6 +927,9 @@
+                 context_budget=context_budget,
+                 restore=restore,
+             )
++            if effort_change:
++                effort_change.save(db, logical_model_id)
++            return binding_id
+ 
+     def _validate_binding(self, wire, upstream, profile, capabilities, policy, ceiling, sampling):
+         if "web_search" in capabilities and (profile not in self._responses_profiles or not {"tools", "streaming"} <= capabilities):
+@@ -1092,6 +1102,7 @@
+         clear_output_ceiling: bool = False,
+         context_budget: dict | None = None,
+         clear_context_budget: bool = False,
++        effort_change=None,
+     ) -> None:
+         changes = {}
+         for field, value in (("display_name", display_name), ("upstream_model_id", upstream_model_id), ("logical_model_id", logical_model_id)):
+@@ -1144,6 +1155,9 @@
+                     sampling,
+                 )
+             self._edit(db, "bindings", binding_id, revision, changes)
++            if effort_change:
++                target = db.execute("SELECT logical_model_id FROM bindings WHERE id = ?", (binding_id,)).fetchone()[0]
++                effort_change.save(db, target)
+             if "upstream_model_id" in changes or "logical_model_id" in changes:
+                 billing.auto_price(db,binding_id,changed=True)
+             if logical_model_id is not None:
+@@ -1250,7 +1264,7 @@
+             raise RouteUnavailable("routing_binding_unavailable")
+         return row[0]
+ 
+-    def update_logical_model(self, logical_id: str, revision: int | None, *, name: str | None = None, enabled: bool | None = None, delete: bool = False, default_binding_id: str | None = None, clear_default: bool = False) -> None:
++    def update_logical_model(self, logical_id: str, revision: int | None, *, name: str | None = None, enabled: bool | None = None, delete: bool = False, default_binding_id: str | None = None, clear_default: bool = False, effort_change=None) -> None:
+         changes = {}
+         if name is not None:
+             changes["name"] = _text(name)
+@@ -1267,6 +1281,12 @@
+                 if db.execute("SELECT 1 FROM bindings WHERE logical_model_id = ? AND deleted = 0 LIMIT 1", (logical_id,)).fetchone():
+                     raise Conflict("Logical model has associated bindings")
+                 changes = {"deleted": 1, "enabled": 0}
++            if effort_change:
++                effort_change.save(db, logical_id)
++                if not changes:
++                    if db.execute("UPDATE logical_models SET revision = revision + 1 WHERE id = ? AND revision = ? AND deleted = 0", (logical_id, revision)).rowcount != 1:
++                        raise Conflict("Model changed")
++                    return
+             self._edit(db, "logical_models", logical_id, revision, changes)
+             if enabled is not None:
+                 db.execute("UPDATE api_keys SET revision = revision + 1 WHERE id IN (SELECT key_id FROM bindings WHERE logical_model_id = ? AND deleted = 0)", (logical_id,))
+@@ -1318,7 +1338,8 @@
+         """Describe configured targets only. Cooldowns, occupancy and rejections stay live at reservation."""
+         with self._transaction(read_only=True) as db:
+             rows, context_required = self._inference_rows(db, logical_id, providers, profiles)
+-        return self._describe_snapshot(rows, context_required)
++            default = db.execute("SELECT CAST(value AS TEXT) FROM metadata WHERE name = ?", ("effort:" + logical_id,)).fetchone()
++        return self._describe_snapshot(rows, context_required, default[0] if default else None)
+ 
+     def _inference_rows(self, db: sqlite3.Connection, logical_id: str, providers: frozenset[str], profiles: frozenset[str]) -> tuple[list[sqlite3.Row], bool]:
+         model = self._logical_model(db, logical_id)
+@@ -1329,7 +1350,7 @@
+         return rows, context_required is not None
+ 
+     @staticmethod
+-    def _describe_snapshot(rows: list[sqlite3.Row], context_required: bool) -> InferenceSnapshot:
++    def _describe_snapshot(rows: list[sqlite3.Row], context_required: bool, default_effort=None) -> InferenceSnapshot:
+         capabilities = []
+         windows, ceilings, defaults = [], [], []
+         # Repeated bindings often share a policy. Decode each distinct policy
+@@ -1353,6 +1374,7 @@
+             raise RouteUnavailable("no_compatible_binding")
+         return InferenceSnapshot(
+             targets=tuple(_target(row) for row in rows),
++            default_effort=default_effort,
+             supports_web_search=any({"tools", "web_search"} <= declared for declared in capabilities),
+             supports_web_search_with_images=any({"tools", "image", "web_search"} <= declared for declared in capabilities),
+             supports_tools=any("tools" in declared for declared in capabilities),

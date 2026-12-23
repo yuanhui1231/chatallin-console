@@ -1,0 +1,243 @@
+--- a/backend/app/gateway/desktop_inference.py
++++ b/backend/app/gateway/desktop_inference.py
+@@ -274,6 +274,32 @@
+     resolved_model: InferenceModel | None = field(default=None, repr=False)
+ 
+     browser_step: BrowserStep = BrowserStep.NONE
++    output_format: dict | None = field(default=None, repr=False)
++    parallel_tools: bool | None = None
++
++    def required_response_options(self) -> frozenset[str]:
++        route = self.resolved_model.managed if self.resolved_model else None
++        combinations = route.response_options if route else ()
++        required = set()
++        if self.output_format:
++            required.add("json_mode" if self.output_format["type"] == "json_object" else "json_schema")
++            if self.stream:
++                required.add("structured_streaming")
++        # An optional optimization may fall back to serial function calls.
++        # A requested output contract must never silently fall back to text.
++        base = set()
++        if self.tools or any(isinstance(m, ToolMessage) or isinstance(m, AIMessage) and m.tool_calls for m in self.messages):
++            base.add("tools")
++        if self.has_images:
++            base.add("image")
++        if any(t.get("type") == "web_search" for t in self.tools):
++            base.add("web_search")
++        if required:
++            _require(any(base | required <= flags for flags in combinations), "No binding supports the requested output format")
++        if self.parallel_tools and any(t.get("type") == "function" for t in self.tools):
++            if any(base | required | {"parallel_tools"} <= flags for flags in combinations):
++                required.add("parallel_tools")
++        return frozenset(required)
+ 
+     def desktop_browser_step(self, native_responses: bool) -> BrowserStep:
+         if native_responses or self.web_chat or self.cloud_agent or self.compaction or not self.stream or self.tool_choice != "auto":
+@@ -525,6 +551,31 @@
+     return tools, specs
+ 
+ 
++def _response_format(value) -> dict | None:
++    if value == {"type": "text"}:
++        return None
++    _require(isinstance(value, dict), "Invalid response format")
++    if value == {"type": "json_object"}:
++        return value
++    _require(value.get("type") == "json_schema" and set(value) <= {"type", "name", "schema", "strict", "description"}, "Unsupported response format")
++    name, schema = value.get("name"), value.get("schema")
++    _require(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) is not None and isinstance(schema, dict), "Invalid response schema")
++    _require(type(value.get("strict", False)) is bool and isinstance(value.get("description", ""), str), "Invalid response schema options")
++    pending = [(schema, 0)]
++    while pending:
++        node, depth = pending.pop()
++        _require(depth <= 64, "Response schema too deep")
++        if isinstance(node, dict):
++            for key, child in node.items():
++                if key in {"$ref", "$recursiveRef", "$dynamicRef"}:
++                    _require(isinstance(child, str) and child.startswith("#"), "Only local schema references are allowed")
++                pending.append((child, depth + 1))
++        elif isinstance(node, list):
++            pending.extend((child, depth + 1) for child in node)
++    _require(len(json.dumps(value, allow_nan=False)) <= 65536, "Response schema too large")
++    return value
++
++
+ def parse_request(body: Any) -> PreparedResponse:
+     _require(isinstance(body, dict), "Expected a JSON object")
+     allowed = {
+@@ -565,7 +616,10 @@
+     included = body.get("include", [])
+     _require(isinstance(included, list) and all(isinstance(v, str) and v in {"reasoning.encrypted_content", "web_search_call.action.sources"} for v in included) and len(included) == len(set(included)), "Unsupported included data")
+     text = body.get("text", {})
+-    _require(isinstance(text, dict) and not (set(text) - {"verbosity"}) and text.get("verbosity", "low") in {"low", "medium", "high"}, "Unsupported text format")
++    _require(isinstance(text, dict) and not (set(text) - {"verbosity", "format"}) and text.get("verbosity", "low") in {"low", "medium", "high"}, "Unsupported text format")
++    output_format = _response_format(text["format"]) if "format" in text else None
++    parallel = body.get("parallel_tool_calls")
++    _require(parallel is None or type(parallel) is bool, "Invalid parallel tool setting")
+     tools, specs = _tools(body.get("tools", []))
+     lookup = {(spec.namespace, spec.name): name for name, spec in specs.items()}
+     history_names = {name: (spec.namespace, spec.name) for name, spec in specs.items()}
+@@ -749,6 +803,8 @@
+         output_limit_explicit="max_output_tokens" in body,
+         prompt_cache_key=cache_key,
+         browser_step=browser_step(items),
++        output_format=output_format,
++        parallel_tools=parallel,
+     )
+ 
+ 
+@@ -890,6 +946,14 @@
+         bindings: dict[str, Any] = {}
+         if request.tools:
+             bindings.update(tools=request.tools, tool_choice=request.tool_choice)
++            if any(t.get("type") == "function" for t in request.tools):
++                if request.resolved_model and request.resolved_model.managed:
++                    bindings["parallel_tool_calls"] = "parallel_tools" in request.required_response_options()
++                elif request.parallel_tools is not None:
++                    bindings["parallel_tool_calls"] = request.parallel_tools
++        if request.output_format:
++            request.required_response_options()
++            bindings["text"] = {"format": request.output_format}
+         if request.prompt_cache_key:
+             bindings["prompt_cache_key"] = request.prompt_cache_key
+         bound = model.bind(**bindings) if bindings else model
+@@ -1150,6 +1214,7 @@
+                 yield chunk
+ 
+     tools = bool(request.tools) or any(isinstance(m, ToolMessage) or isinstance(m, AIMessage) and m.tool_calls for m in request.messages)
++    required = request.required_response_options()
+     dispatch = route.dispatch
+     if stream and request.cloud_agent:
+         dispatch = route.work_stream_dispatch or dispatch
+@@ -1165,6 +1230,7 @@
+         send=send,
+         stream=stream,
+         requires_tools=tools,
++        **({"required_response_options": required} if required else {}),
+         **({"requires_web_search": True} if any(t.get("type") == "web_search" for t in request.tools) else {}),
+         requires_image=request.has_images,
+         effort=request.effort,
+--- a/backend/app/gateway/routers/desktop_inference.py
++++ b/backend/app/gateway/routers/desktop_inference.py
+@@ -108,6 +108,7 @@
+     except ChatModelError:
+         raise HTTPException(503, "Model catalog unavailable") from None
+     profiles = [item.profile for item in resolved]
++    response_options = {item.profile.name: item.managed.response_options for item in resolved if item.managed and item.managed.response_options}
+     work_models = {item.profile.name for item in resolved if item.supports_work}
+     try:
+         provider, principal = resolve_model_authorization(user, is_internal=False)
+@@ -139,6 +140,9 @@
+             raise
+         reasoning = resolve_reasoning_contract(model)
+         codex_model = _codex_model_identity(model)
++        options = response_options.get(model.name, ())
++        formats = [format_name for format_name, flag in (("json_object", "json_mode"), ("json_schema", "json_schema")) if any(flag in combo for combo in options)]
++        streaming_formats = [name for name in formats if any({"json_mode" if name == "json_object" else "json_schema", "structured_streaming"} <= combo for combo in options)]
+         result.append(
+             {
+                 "id": model.name,
+@@ -150,6 +154,7 @@
+                 "desktop_ultra": inference.supports_ultra(model, reasoning, native_codex_model=codex_model),
+                 "supports_vision": model.supports_vision,
+                 "supports_work": model.name in work_models,
++                **({"response_formats": formats, "streaming_response_formats": streaming_formats, "supports_parallel_tools": any({"tools", "parallel_tools"} <= combo for combo in options)} if options else {}),
+                 "supports_audio": inference.supports_tool_audio(model),
+                 "supports_web_search": supports_web_search(model),
+                 "supports_standalone_web_search": standalone_search.supports_standalone_search(model),
+@@ -1327,6 +1332,8 @@
+     try:
+         prepared = await await_drained(asyncio.to_thread(inference.parse_request, body))
+         prepared.resolved_model = resolved
++        if prepared.output_format:
++            prepared.required_response_options()
+         prepared.cloud_agent = grant is not None
+         prepared.web_chat = bool(headers.get("x-chatallin-chat-turn"))
+         conversation = headers.get("x-chatallin-conversation", "")
+--- a/backend/app/gateway/inference_models.py
++++ b/backend/app/gateway/inference_models.py
+@@ -60,6 +60,9 @@
+         or any(type(v) is not bool for v in (route.native_responses, route.split_inline_thinking, route.use_provider_output_limit, route.supports_output_limit))
+         or (route.dispatch is not None and not callable(route.dispatch))
+         or any(callback is not None and (route.dispatch is None or not callable(callback)) for callback in (route.work_stream_dispatch, route.desktop_stream_dispatch, route.web_chat_stream_dispatch))
++        or not isinstance(route.response_options, frozenset)
++        or (route.response_options and (not route.native_responses or not callable(route.dispatch)))
++        or any(not isinstance(options, frozenset) or not options <= {"tools", "image", "web_search", "parallel_tools", "json_mode", "json_schema", "structured_streaming"} for options in route.response_options)
+         or type(route.supports_web_search) is not bool
+         or type(route.supports_web_search_with_images) is not bool
+         or (route.supports_web_search_with_images and not (route.supports_web_search and route.supports_vision))
+--- a/backend/packages/extension-api/deerflow_extension_api/contracts.py
++++ b/backend/packages/extension-api/deerflow_extension_api/contracts.py
+@@ -241,6 +241,10 @@
+     supports_web_search: bool = False
+     # Vision and search may be implemented by disjoint sets of upstreams.
+     supports_web_search_with_images: bool = False
++    # Per-binding capability combinations, with no provider or Key identities.
++    # Opted-in native dispatchers accept required_response_options and enforce
++    # them again for each reservation, including all retries.
++    response_options: frozenset[frozenset[str]] = frozenset()
+ 
+ 
+ @dataclass(frozen=True)
+--- a/examples/deerflow-extension-model-routing/deerflow_extension_model_routing/adapter.py
++++ b/examples/deerflow-extension-model-routing/deerflow_extension_model_routing/adapter.py
+@@ -118,9 +118,11 @@
+             bound = replace(self, template=template, expected_targets=snapshot.targets, observe_http=observe_http)
+             return create_model(bound, model_overrides=model_overrides)
+ 
+-        def dispatch(*, model_overrides, observe_http, send, stream, requires_tools, requires_image, effort, provider_session, requires_web_search=False, codex_stream=False, web_chat_stream=False, work_stream=False):
++        def dispatch(*, model_overrides, observe_http, send, stream, requires_tools, requires_image, effort, provider_session, requires_web_search=False, required_response_options=frozenset(), codex_stream=False, web_chat_stream=False, work_stream=False):
+             bound = replace(self, template=template, expected_targets=snapshot.targets, observe_http=observe_http)
+             model = RoutedChatModel(route=bound, sampling=_sampling(model_overrides), cache=False, codex_stream=codex_stream, web_chat_stream=web_chat_stream, work_stream=work_stream)
++            if required_response_options and (not template or not template.native or not required_response_options <= {"parallel_tools", "json_mode", "json_schema", "structured_streaming"}):
++                raise ChatModelError("routing_incompatible")
+             if template is None:
+                 # Preserve the portable route's full history, schema and byte
+                 # checks in _aexecute. The host selects the Codex stream policy.
+@@ -136,6 +138,7 @@
+                 if not template.supports_vision:
+                     raise ChatModelError("routing_incompatible")
+                 required.add("image")
++            required.update(required_response_options)
+             needs = _Requirements(required, model.sampling.get("max_tokens"), None)
+             return model._adispatch(needs, send, stream=stream, effort=effort, provider_session=provider_session, codex_stream=codex_stream)
+ 
+@@ -158,6 +161,7 @@
+             reasoning=template.reasoning.model_dump(exclude_none=True) if template else None,
+             max_request_bytes=template.max_request_bytes if template else None,
+             native_responses=bool(template and template.native),
++            response_options=snapshot.response_options if template and template.native else frozenset(),
+             supports_web_search=bool(template and template.native and snapshot.supports_web_search),
+             supports_web_search_with_images=bool(template and template.native and template.supports_vision and snapshot.supports_web_search_with_images),
+             split_inline_thinking=bool(template and template.protocol == "deepseek-chat"),
+--- a/examples/deerflow-extension-model-routing/deerflow_extension_model_routing/store.py
++++ b/examples/deerflow-extension-model-routing/deerflow_extension_model_routing/store.py
+@@ -216,6 +216,7 @@
+     max_output_tokens: int | None
+     default_output_tokens: int | None
+     default_effort: str | None = None
++    response_options: frozenset[frozenset[str]] = frozenset()
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+@@ -1375,6 +1376,10 @@
+         return InferenceSnapshot(
+             targets=tuple(_target(row) for row in rows),
+             default_effort=default_effort,
++            response_options=frozenset(
++                frozenset(flags & {"tools", "image", "web_search", "parallel_tools", "json_mode", "json_schema", "structured_streaming"})
++                for flags in capabilities
++            ),
+             supports_web_search=any({"tools", "web_search"} <= declared for declared in capabilities),
+             supports_web_search_with_images=any({"tools", "image", "web_search"} <= declared for declared in capabilities),
+             supports_tools=any("tools" in declared for declared in capabilities),
+--- a/examples/deerflow-extension-model-routing/deerflow_extension_model_routing/admin.py
++++ b/examples/deerflow-extension-model-routing/deerflow_extension_model_routing/admin.py
+@@ -302,6 +302,7 @@
+             if choices and choices != {DEFAULT} and model["inference_profile"] is None:
+                 model["protocol"] = next(iter(choices)) if len(choices) == 1 else "per-binding"
+             model["published"] = bool(model["published"]) or model["id"] in logical_models or model["legacy_name"] is not None or model["public_name"] is not None
++        snapshot["responses_output_options"] = True
+         snapshot["effort_presets"] = PRESETS
+         snapshot["profile_efforts"] = {
+             name: {"values": value.reasoning.effort.values, "default": value.reasoning.effort.default}

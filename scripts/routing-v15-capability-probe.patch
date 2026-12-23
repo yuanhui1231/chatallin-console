@@ -1,0 +1,525 @@
+--- a/examples/deerflow-extension-model-routing/deerflow_extension_model_routing/admin.py
++++ b/examples/deerflow-extension-model-routing/deerflow_extension_model_routing/admin.py
+@@ -15,13 +15,14 @@
+ 
+ from . import billing, management
+ from .adapter import Route, create_model
++from .capability_probe import probe_capability
+ from .discovery import discover_models
+ from .efforts import PRESETS, DefaultChange
+ from .migration import LegacyMigration
+ from .profiles import STATELESS_RESPONSES, InferenceProfile
+ from .protocols.catalog import DEFAULT, PROTOCOLS, InvalidProtocol, protocol
+ from .public_endpoints import InvalidEndpoint
+-from .store import Conflict, DeletedBinding, NewProvider, RouteUnavailable, RoutingStore, StorageUnavailable
++from .store import Conflict, DeletedBinding, DispatchDenied, NewProvider, RouteUnavailable, RoutingStore, StorageUnavailable
+ 
+ RoutingID = Annotated[str, Path(pattern=r"^[0-9a-f]{32}$")]
+ RecordID = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
+@@ -51,6 +52,14 @@
+ 
+ class _Input(BaseModel):
+     model_config = ConfigDict(extra="forbid")
++
++
++class CapabilityProbe(_Input):
++    revision: Revision
++    upstream_model_id: Text
++    inference_profile: Text | None = None
++    check: Text
++    run_id: RecordID | None = None
+ 
+ 
+ class ContextBudget(_Input):
+@@ -302,6 +311,7 @@
+             if choices and choices != {DEFAULT} and model["inference_profile"] is None:
+                 model["protocol"] = next(iter(choices)) if len(choices) == 1 else "per-binding"
+             model["published"] = bool(model["published"]) or model["id"] in logical_models or model["legacy_name"] is not None or model["public_name"] is not None
++        snapshot["capability_probes"] = True
+         snapshot["responses_output_options"] = True
+         snapshot["effort_presets"] = PRESETS
+         snapshot["profile_efforts"] = {
+@@ -393,6 +403,18 @@
+             masked = store.rotate_key(key_id, body.revision, body.secret.get_secret_value())
+         return {"id": key_id, "revision": body.revision + 1, "masked_secret": masked}
+ 
++    @router.post("/keys/{key_id}/capabilities")
++    def check_capability(key_id: RoutingID, body: CapabilityProbe, response: Response) -> dict:
++        response.headers["Cache-Control"] = "no-store"
++        try:
++            with _mutation():
++                if body.inference_profile is not None and body.inference_profile not in templates:
++                    raise ValueError()
++                route = make_route("", inference_profile=body.inference_profile)
++                return probe_capability(store, route, key_id, body.revision, body.upstream_model_id, body.check, body.inference_profile, body.run_id)
++        except (DispatchDenied, RouteUnavailable, ChatModelError):
++            raise HTTPException(status_code=409, detail={"code": "routing_key_unavailable"}) from None
++
+     @router.post("/keys/{key_id}/sync")
+     def sync_models(key_id: RoutingID, response: Response) -> dict:
+         try:
+--- /dev/null
++++ b/examples/deerflow-extension-model-routing/deerflow_extension_model_routing/capability_probe.py
+@@ -0,0 +1,462 @@
++"""Bounded synthetic checks for the selected Key. Never execute returned tools."""
++
++from __future__ import annotations
++
++import base64
++import hashlib
++import secrets
++import struct
++import time
++import zlib
++from types import SimpleNamespace
++
++import httpx
++
++from .http11 import ensure_supported_transport
++from .protocols import wire
++from .protocols.catalog import DEFAULT, protocol, validate_binding
++from .protocols.common import InvalidResponse, UnsupportedRequest, dump, load
++from .public_endpoints import PublicHTTPTransport
++from .store import DispatchDenied, _text
++
++LIMIT = 512 * 1024
++CHECKS = {
++    "streaming",
++    "tools",
++    "single",
++    "image",
++    "json_mode",
++    "json_schema",
++    "web_search",
++}
++
++
++def _picture():
++    # An in-memory test pattern. No file, URL or user attachment is read.
++    palette = {
++        "black": b"\0\0\0",
++        "white": b"\xff\xff\xff",
++        "red": b"\xff\0\0",
++        "green": b"\0\xff\0",
++        "blue": b"\0\0\xff",
++        "yellow": b"\xff\xff\0",
++    }
++    names = secrets.SystemRandom().sample(list(palette), 4)
++    row = b"\0" + b"".join(palette[n] * 80 for n in names)
++
++    def chunk(tag, contents):
++        return (
++            struct.pack(">I", len(contents))
++            + tag
++            + contents
++            + struct.pack(">I", zlib.crc32(tag + contents))
++        )
++
++    data = b"\x89PNG\r\n\x1a\n" + chunk(
++        b"IHDR", struct.pack(">IIBBBBB", 320, 80, 8, 2, 0, 0, 0)
++    )
++    data += chunk(b"IDAT", zlib.compress(row * 80)) + chunk(b"IEND", b"")
++    return "data:image/png;base64," + base64.b64encode(data).decode(), " ".join(names)
++
++
++def _sample(model, check, responses, limit):
++    body = {"model": model, "stream": True}
++    if limit:
++        body["max_output_tokens" if responses else "max_tokens"] = min(limit, 320)
++    if responses:
++        body["store"] = False
++    expected = "OK"
++    prompt = "Reply with just OK."
++    picture = None
++    if check in {"tools", "single"}:
++        expected = {"read_a": 13, "read_b": 29} if check == "tools" else {"read_a": 13}
++        prompt = (
++            "In one turn call "
++            + " and ".join(f"{k} with n={v}" for k, v in expected.items())
++            + ". Do not wait for results or output text."
++        )
++        functions = [
++            dict(
++                name=name,
++                description="Read a test value",
++                parameters={
++                    "type": "object",
++                    "properties": {"n": {"type": "integer"}},
++                    "required": ["n"],
++                    "additionalProperties": False,
++                },
++            )
++            for name in expected
++        ]
++        body["tools"] = [
++            dict(type="function", **f)
++            if responses
++            else dict(type="function", function=f)
++            for f in functions
++        ]
++        if check == "tools":
++            body["parallel_tool_calls"] = True
++    elif check == "image":
++        picture, expected = _picture()
++        prompt = "Name the four color bands from left to right. Use only black, white, red, green, blue or yellow. Reply with four lowercase words separated by spaces."
++    elif check in {"json_mode", "json_schema"}:
++        if check == "json_mode":
++            prompt = 'If plain text is permitted reply with the unquoted word BLUE. If the API requires JSON, reply with {"color":"blue"}.'
++            expected = {"color": "blue"}
++            fmt = {"type": "json_object"}
++        else:
++            field, value = "check_" + secrets.token_hex(3), secrets.token_hex(4)
++            expected = {field: value}
++            prompt = 'Return the JSON object required by the API schema with its only allowed value. If no schema is supplied return {"other":0}.'
++            schema = {
++                "name": "probe",
++                "strict": True,
++                "schema": {
++                    "type": "object",
++                    "additionalProperties": False,
++                    "properties": {field: {"type": "string", "enum": [value]}},
++                    "required": [field],
++                },
++            }
++            fmt = {
++                "type": "json_schema",
++                **(schema if responses else {"json_schema": schema}),
++            }
++        if responses:
++            body["text"] = {"format": fmt}
++        else:
++            body["response_format"] = fmt
++    elif check == "web_search":
++        prompt = (
++            "Use web search once to find the IANA example domains page, then reply OK."
++        )
++        body.update(tools=[{"type": "web_search"}], tool_choice="required")
++    content = prompt
++    if picture:
++        content = (
++            [
++                {"type": "input_text", "text": prompt},
++                {"type": "input_image", "image_url": picture},
++            ]
++            if responses
++            else [
++                {"type": "text", "text": prompt},
++                {"type": "image_url", "image_url": {"url": picture}},
++            ]
++        )
++    body["input" if responses else "messages"] = [{"role": "user", "content": content}]
++    return body, expected
++
++
++def _parse(raw, responses):
++    fragments, calls, terminal, search = [], {}, False, False
++    finished = False
++    for line in raw.decode().splitlines():
++        if not line.startswith("data:"):
++            continue
++        payload = line[5:].strip()
++        if payload == "[DONE]":
++            if not responses:
++                terminal = True
++            continue
++        if not payload:
++            continue
++        if terminal:
++            raise InvalidResponse()
++        item = load(payload)
++        if item.get("error") or item.get("type") in (
++            "response.failed",
++            "response.incomplete",
++            "error",
++        ):
++            raise InvalidResponse()
++        if responses:
++            if item.get("type") == "response.output_text.delta" and item.get("delta"):
++                fragments.append(item["delta"])
++            if item.get("type") == "response.completed":
++                result = item["response"]
++                terminal = result.get("status") == "completed" and not result.get(
++                    "error"
++                )
++                for i, tool in enumerate(result.get("output", [])):
++                    if (
++                        tool["type"] == "function_call"
++                        and tool.get("status", "completed") == "completed"
++                    ):
++                        calls[i] = [tool["call_id"], tool["name"], tool["arguments"]]
++                    if (
++                        tool["type"] == "web_search_call"
++                        and tool.get("status") == "completed"
++                    ):
++                        search = True
++        else:
++            for choice in item.get("choices", []):
++                if choice.get("index", 0) != 0:
++                    continue
++                if choice.get("finish_reason") is not None:
++                    if choice["finish_reason"] not in ("stop", "tool_calls"):
++                        raise InvalidResponse()
++                    finished = True
++                delta = choice.get("delta") or {}
++                if delta.get("content"):
++                    fragments.append(delta["content"])
++                for tool in delta.get("tool_calls") or []:
++                    entry = calls.setdefault(tool["index"], ["", "", ""])
++                    fn = tool.get("function") or {}
++                    entry[0] += tool.get("id") or ""
++                    entry[1] += fn.get("name") or ""
++                    entry[2] += fn.get("arguments") or ""
++    if not terminal or (not responses and not finished):
++        raise InvalidResponse()
++    return (
++        [s for s in fragments if s.strip()],
++        "".join(fragments).strip(),
++        list(calls.values()),
++        search,
++    )
++
++
++def _grade(check, expected, raw, responses):
++    segments, text, calls, search = _parse(raw, responses)
++    if check in {"tools", "single"}:
++        valid = [
++            (cid, name)
++            for cid, name, args in calls
++            if isinstance(cid, str)
++            and cid.strip()
++            and name in expected
++            and load(args) == {"n": expected[name]}
++        ]
++        if (
++            len(valid) != len(calls)
++            or not valid
++            or len(set(cid for cid, _ in valid)) != len(valid)
++        ):
++            return []
++        if (
++            len(valid) == 2
++            and {name for _, name in valid} == set(expected)
++            and check == "tools"
++        ):
++            return ["tools", "parallel_tools"]
++        return ["tools"] if len(valid) == 1 else []
++    if check in {"json_mode", "json_schema"}:
++        if not segments or not text.startswith("{") or load(text) != expected:
++            return []
++        return [check] + (["structured_streaming"] if len(segments) > 1 else [])
++    if check == "web_search":
++        return ["web_search"] if search else []
++    if check == "image":
++        return (
++            ["image"]
++            if text.lower().replace(",", "").rstrip(".").split() == expected.split()
++            else []
++        )
++    return ["streaming"] if segments else []
++
++
++class _DiscardTools:
++    # Native decoders normally issue references for follow-up requests. The
++    # probe has no follow-ups, so keep even private provider metadata out of DB.
++    def __init__(self, model):
++        self.attempt = SimpleNamespace(upstream_model_id=model)
++
++    def issue(self, call_id, name, args, private):
++        return call_id or "test_" + secrets.token_hex(6)
++
++
++def _send(store, route, key, revision, spec, base, template, body, provider, endpoint):
++    probe, _, actual, profile, secret = store.reserve_key_probe(key, revision)
++    try:
++        if actual != provider or endpoint != profile:
++            raise DispatchDenied()
++        path = route.resource_path
++        request = httpx.Request("POST", base.join(path), content=dump(body).encode())
++        dispatch = SimpleNamespace(
++            protocol=spec.id, credential=secret, attempt=None, max_request_bytes=LIMIT
++        )
++        request, exchange = wire.prepare(store, dispatch, request)
++        if template:
++            request.headers.update(template.headers(base, None))
++        deadline = time.monotonic() + 28
++        sent = False
++
++        def trace(event, _info):
++            nonlocal sent
++            if event == "http11.send_request_headers.started":
++                if sent or time.monotonic() >= deadline:
++                    raise DispatchDenied()
++                store.authorize_key_probe(probe)
++                sent = True
++
++        request.extensions["trace"] = trace
++        transport = (
++            PublicHTTPTransport
++            if provider in route.public_providers
++            else httpx.HTTPTransport
++        )
++        with httpx.Client(
++            transport=transport(
++                http1=True,
++                http2=False,
++                retries=0,
++                verify=route.tls_context,
++                trust_env=False,
++            ),
++            timeout=httpx.Timeout(19, connect=7),
++            follow_redirects=False,
++            trust_env=False,
++        ) as client:
++            response = client.send(request, stream=True)
++            try:
++                if not sent:
++                    raise DispatchDenied()
++                if response.status_code != 200:
++                    return {
++                        400: "rejected",
++                        401: "auth",
++                        402: "quota",
++                        403: "denied",
++                        404: "missing",
++                        405: "missing",
++                        422: "rejected",
++                        429: "limited",
++                    }.get(response.status_code, "upstream"), b""
++                if (
++                    response.headers.get("content-encoding", "identity").lower()
++                    != "identity"
++                ):
++                    raise InvalidResponse()
++                raw = bytearray()
++                for part in response.iter_raw():
++                    if time.monotonic() >= deadline or len(raw) + len(part) > LIMIT:
++                        raise InvalidResponse()
++                    raw.extend(part)
++                if not spec.uses_profiles:
++                    local = wire.Exchange(
++                        spec, _DiscardTools(body["model"]), True, exchange.policy
++                    )
++                    decoder = wire._Decoder(local, response.headers)
++                    raw = b"".join([*decoder.feed(bytes(raw)), *decoder.finish()])
++                elif (
++                    "text/event-stream"
++                    not in response.headers.get("content-type", "").lower()
++                ):
++                    return "not_stream", b""
++                return "ok", bytes(raw)
++            finally:
++                response.close()
++    finally:
++        store.release_key_probe(probe)
++
++
++def probe_capability(store, route, key_id, revision, model, check, profile, run_id):
++    ensure_supported_transport()
++    model = _text(model)
++    with store._transaction(read_only=True) as db:
++        row = db.execute(
++            """SELECT k.credential_id, k.revision, k.provider_id, coalesce(k.endpoint_profile,p.endpoint_profile) endpoint
++          FROM api_keys k JOIN providers p ON k.provider_id=p.id
++          WHERE k.id=? AND k.deleted=0 AND p.deleted=0""",
++            (key_id,),
++        ).fetchone()
++    if not row or row["revision"] != revision:
++        raise DispatchDenied()
++    provider, endpoint = row["provider_id"], row["endpoint"]
++    base = route.endpoint_for(provider, endpoint)
++    spec = protocol(route.provider_protocols.get(provider, DEFAULT))
++    template = route.template
++    native = bool(template and template.native)
++    validate_binding(spec.id, model, profile, set(), None)
++    scope = [
++        key_id,
++        row["credential_id"],
++        provider,
++        endpoint,
++        str(base),
++        spec.id,
++        profile,
++        model,
++    ]
++    name = "probe:v1:" + hashlib.sha256(dump(scope).encode()).hexdigest()
++
++    def read(db):
++        found = db.execute(
++            "SELECT value FROM metadata WHERE name=?", (name,)
++        ).fetchone()
++        return load(found[0]) if found else {}
++
++    if check == "history":
++        with store._transaction(read_only=True) as db:
++            return {"results": read(db).get("results", {})}
++    if (
++        check not in CHECKS
++        or (
++            check == "image"
++            and (not spec.vision or (template and not template.supports_vision))
++        )
++        or (check in ("tools", "single") and not spec.tools)
++        or (check in ("json_mode", "json_schema") and not spec.uses_profiles)
++        or (check == "web_search" and not native)
++    ):
++        raise ValueError("Unsupported capability")
++    limit = (
++        min(320, (template.max_tokens if template else None) or 320)
++        if spec.supports_output_limit
++        else None
++    )
++    body, expected = _sample(model, check, native, limit)
++    started = time.time_ns()
++    passed = []
++    try:
++        code, raw = _send(
++            store,
++            route,
++            key_id,
++            revision,
++            spec,
++            base,
++            template,
++            body,
++            provider,
++            endpoint,
++        )
++        if code == "ok":
++            passed = _grade(check, expected, raw, native)
++            if not passed:
++                code = "mismatch"
++    except httpx.TimeoutException:
++        code = "timeout"
++    except (httpx.HTTPError, OSError):
++        code = "network"
++    except UnsupportedRequest:
++        code = "rejected"
++    except (
++        TypeError,
++        ValueError,
++        KeyError,
++        IndexError,
++        AttributeError,
++        OverflowError,
++        RecursionError,
++    ):
++        code = "invalid"
++    result = {"passed": passed, "code": code, "at": int(time.time())}
++    with store._transaction() as db:
++        record = read(db)
++        # Keep late results from an interrupted run out of the next test.
++        if check == "streaming":
++            if record.get("started", 0) > started:
++                return result
++            record = {"run_id": run_id, "started": started, "results": {}}
++        elif record.get("run_id") != run_id:
++            return result
++        results = record.setdefault("results", {})
++        if check == "tools":
++            results.pop("single", None)
++        results[check] = result
++        db.execute(
++            "INSERT OR REPLACE INTO metadata(name,value) VALUES (?,?)",
++            (name, dump(record).encode()),
++        )
++    return result
