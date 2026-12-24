@@ -1,0 +1,28 @@
+name: Console checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  console:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm test -- --maxWorkers=2
+      - name: Check initial publication and an in-place update
+        run: |
+          site="$RUNNER_TEMP/console"
+          npm run deploy:local -- "$site" --init https://work.example/
+          node scripts/deploy-local.mjs "$site"

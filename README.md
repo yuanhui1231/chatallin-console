@@ -14,16 +14,23 @@ ChatAllIn 管理台与工作台使用同一个 Gateway。成员可查看当前�
 
 控制台和工作台应连接同一个 Gateway。开发模式下，`DEERFLOW_PROXY_TARGET` 决定 Vite 转发 `/api` 的目标，默认是 `http://127.0.0.1:8001`。静态部署时由反向代理设置目标。如果只看到了验证用模型，先确认两边使用的 Gateway 和账号，无需复制密钥。
 
-统一部署时在构建产物 `index.html` 的 `<head>` 中设置以下元数据。示例的工作台地址请按部署修改。
+## 从 Git 部署
 
-```html
-<meta name="chatallin-model-source" content="routing" />
-<meta name="chatallin-workbench-url" content="http://127.0.0.1:5197/" />
+管理台和工作台连接同一个 Gateway。在 Web 项目中按 `examples/deerflow-extension-model-routing/NEW_ENGINE.md` 部署带路由扩展的 Gateway 和对应 Worker。后端锁文件会安装路由扩展，账号管理、用量与计费功能由网关提供。旧版 v15 补丁和复制验证脚本只用于查看历史版本，当前部署无需逐个应用。账号库、加密密钥和路由数据库由站点单独保管。
+
+本仓库执行 `npm ci` 和 `npm test -- --maxWorkers=2`。首次发布请替换静态目录和工作台 URL。该命令先在相邻临时目录校验完整资源，再整体发布到新目录。目标的父目录应已存在。
+
+```bash
+npm run deploy:local -- /path/to/console --init https://work.example/
 ```
 
-`routing` 要求 Gateway 启用路由扩展。目录异常时管理台保留错误和重试入口，旧地址 `/#legacy` 返回模型管理。「我的模型」始终使用本站会话和目录。`chatallin-workbench-url` 仅用于「打开工作台」，只接受不含登录信息、查询和片段的 HTTP(S) 地址。无需配置第二个控制台。
+后续更新只需指定原目录。命令读取原站点的工作台地址和统一路由标识，先复制新资源再替换入口。已打开的页面仍能访问旧资源。两个命令只生成静态站点，均不会启动服务、修改密钥或写入用户数据。
 
-后续更新已启用统一模型管理的本机静态站点时，在管理台项目执行 `npm run deploy:local -- "/absolute/path/to/console"`。命令构建前端并核对目标页的管理台标识、路由模式和工作台地址。资源就绪后才替换入口，保留打开中的页面可能需要的旧资源。只更新静态文件，不会启动服务或改写账号、模型和密钥。首次部署先按上文配置站点。
+```bash
+npm run deploy:local -- /path/to/console
+```
+
+首次发布会写入 `chatallin-model-source=routing` 和 `chatallin-workbench-url`。工作台地址仅用于“打开工作台”，支持不含登录信息、查询和片段的 HTTP(S) 地址。请将两个站点的 `/api` 配置到同一个 Gateway。管理台会在目录异常时显示错误和重试入口。单独执行 `npm run build` 仍生成可由运维配置的通用构建。
 
 ## 使用管理台
 
@@ -82,7 +89,7 @@ ChatAllIn 管理台与工作台使用同一个 Gateway。成员可查看当前�
 
 部署时需同时更新管理台和 Gateway。新增的用户创建、密码重置与全平台统计要求管理员交互式登录。更新静态资源不会更新后端接口。用户管理与运行报表沿用现有数据库表。
 
-如需补全历史调用明细，可在 Gateway 对应的 Python 环境中运行 `python scripts/restore-usage-samples.py <SQLite 路径>` 只读核对。该脚本仅处理匹配到同一运行、会话和模型，且调用数、输入输出及缓存统计全部吻合的已结束运行。添加 `--apply-with-backup <新备份文件>` 后先保存原用量列，再在事务中追加数值明细。备份包含运行标识，需放在受限目录中。该操作不会重放请求或修改余额。
+如需补全历史调用明细，可在 Web 仓库的 `backend` 目录运行 `uv run --no-sync python scripts/restore_usage_samples.py <SQLite 路径>` 只读核对。该脚本仅处理匹配到同一运行、会话和模型，且调用数、输入输出及缓存统计全部吻合的已结束运行。添加 `--apply-with-backup <新备份文件>` 后先保存原用量列，再在事务中追加数值明细。备份包含运行标识，需放在受限目录中。该操作不会重放请求或修改余额。
 
 ### 成本与额度
 

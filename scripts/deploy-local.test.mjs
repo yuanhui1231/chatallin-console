@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it } from "vitest";
 import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { publishConsole } from "./deploy-local.mjs";
+import { initializeConsole, publishConsole } from "./deploy-local.mjs";
 
 let base, source, target;
 const title = "<title>ChatAllIn Console</title>";
@@ -64,4 +64,33 @@ it("refuses a linked assets directory", async () => {
   await expect(publishConsole(source, target)).rejects.toThrow();
   await expect(readFile(join(other, "new.js"))).rejects.toMatchObject({ code: "ENOENT" });
   expect(await readFile(join(target, "index.html"), "utf8")).toBe(deployed);
+});
+
+it("can initialize a fresh build and update it without copying metadata by hand", async () => {
+  const fresh = join(base, "fresh");
+  await initializeConsole(source, fresh, "https://work.example/work");
+  await publishConsole(source, fresh);
+  const html = await readFile(join(fresh, "index.html"), "utf8");
+  expect(html.match(/name="chatallin-model-source" content="routing"/g)).toHaveLength(1);
+  expect(html.match(/name="chatallin-workbench-url" content="https:\/\/work\.example\/work"/g)).toHaveLength(1);
+  expect(await readFile(join(fresh, "assets/new.js"), "utf8")).toBe("new");
+  expect(await readFile(join(source, "index.html"), "utf8")).toBe(page);
+});
+
+it.each(["file:///tmp/file", "https://user@work.example", "https://work.example/?token=test", "https://work.example/#page", ""])(
+  "does not create a site with an invalid workbench address %s",
+  async (url) => {
+    const fresh = join(base, "fresh");
+    await expect(initializeConsole(source, fresh, url)).rejects.toThrow();
+    await expect(readFile(join(fresh, "index.html"))).rejects.toMatchObject({ code: "ENOENT" });
+  },
+);
+
+it("never overwrites another deployment or publishes part of a broken first build", async () => {
+  await expect(initializeConsole(source, target, "https://other.example/")).rejects.toThrow();
+  expect(await readFile(join(target, "index.html"), "utf8")).toBe(deployed);
+  await rm(join(source, "assets/new.js"));
+  const fresh = join(base, "fresh");
+  await expect(initializeConsole(source, fresh, "https://work.example/")).rejects.toThrow();
+  await expect(readFile(join(fresh, "index.html"))).rejects.toMatchObject({ code: "ENOENT" });
 });
