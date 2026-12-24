@@ -20,3 +20,22 @@ it("shows the reusable console examples without making backend requests", async 
   expect(nav.getAttribute("aria-current")).toBe("page");
   expect(fetch).not.toHaveBeenCalled();
 });
+
+it("navigates to a linked section after the preview loads and updates the local meters", async () => {
+  const original = Element.prototype.scrollIntoView;
+  const scroll = vi.fn();
+  Element.prototype.scrollIntoView = scroll;
+  const url = window.location.href;
+  try {
+    window.history.replaceState(null, "", "#usage-widgets");
+    render(<Preview />);
+    expect(scroll.mock.contexts).toContain(document.getElementById("usage-widgets"));
+    await userEvent.click(screen.getByRole("button", { name: "增加数值" }));
+    expect(screen.getByRole("meter", {name:"并发占用"}).getAttribute("aria-valuetext")).toBe("90%");
+    await userEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(screen.getByText("示例数据已更新")).toBeTruthy();
+  } finally {
+    Element.prototype.scrollIntoView = original;
+    window.history.replaceState(null, "", url);
+  }
+});
