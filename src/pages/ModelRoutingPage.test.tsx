@@ -1030,6 +1030,7 @@ function batchSetup(failOnce?: string, models = ["upstream", "gpt-5.5", "gpt-4.1
   const data = {
     ...unified,
     capability_probes: !!probe,
+    ultra_configurable: true,
     responses_output_options: outputs,
     providers: [{ ...catalog.providers[0], endpoint_profile: null, protocol: "openai-compatible", base_url: "https://api.openai.com/v1/" }],
     pricing_available: true,
@@ -1235,13 +1236,15 @@ it("saves effort and advanced capabilities independently across a batch", async 
   await user.click(row.getByRole("combobox", { name: "默认思考强度" }));
   expect(screen.queryByRole("option", { name: "关闭" })).toBeNull();
   await user.click(await screen.findByRole("option", { name: "极高" }));
+  await user.click(row.getByRole("checkbox", { name: "启用 Ultra" }));
   await user.click(row.getByText("高级能力"));
   await user.click(row.getByRole("checkbox", { name: "并行工具" }));
   await user.click(summary);
   await user.click(dialog.getByRole("button", { name: "添加 2 个模型" }));
   await waitFor(() => expect(writes).toHaveLength(2));
-  expect(writes[0]).toMatchObject({ default_effort: "xhigh", first_binding: { capabilities: ["streaming", "tools", "image", "parallel_tools"] } });
+  expect(writes[0]).toMatchObject({ ultra_enabled: true, default_effort: "xhigh", first_binding: { capabilities: ["streaming", "tools", "image", "parallel_tools"] } });
   expect(writes[1]).not.toHaveProperty("default_effort");
+  expect(writes[1]).not.toHaveProperty("ultra_enabled");
   expect(writes[1].first_binding.capabilities).toEqual(["streaming", "tools", "image"]);
 });
 
@@ -1445,4 +1448,60 @@ it("allows cancelling an in-flight check without applying a late answer", async 
   await waitFor(() => expect(writes).toHaveLength(1));
   expect(writes[0].first_binding.capabilities).toEqual(["streaming"]);
   expect(probe).toHaveBeenCalledTimes(1);
+});
+
+it("offers an official Work preset without changing the ordinary Chat default", async () => {
+  const data = {
+    ...unified, ultra_configurable: true,
+    work_effort_presets: { "gpt-6.1-sol": ["low", "medium", "high", "xhigh", "max"] },
+    logical_models: [{ ...unified.logical_models[0], inference_profile: "builtin-responses" }],
+    bindings: [
+      { ...unified.bindings[0], upstream_model_id: "openai/gpt-6.1-sol-2026-12-01" },
+      { ...unified.bindings[0], id: "retired", enabled: false, upstream_model_id: "without-a-preset" },
+    ],
+  };
+  vi.stubGlobal("fetch", vi.fn(async () => response(data)));
+  const user = userEvent.setup();
+  render(<ModelRoutingPage section="models"/>);
+  await user.click(within(await screen.findByRole("table", { name: "逻辑模型" })).getByRole("button", { name: "编辑" }));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.queryByText("默认思考强度")).toBeNull();
+  expect(dialog.getByText("普通 Chat 使用上游默认设置。启用 Ultra 后，桌面端和网页 Work 可选择推理强度。")).toBeTruthy();
+  await user.click(dialog.getByRole("checkbox", { name: "启用 Ultra" }));
+  expect(dialog.getByRole("checkbox", { name: "启用 Ultra" }).getAttribute("aria-checked")).toBe("true");
+});
+
+it.each([false, true])("saves only the changed Ultra policy with the model revision (was %s)", async (enabled) => {
+  const data = {
+    ...unified, ultra_configurable: true,
+    profile_efforts: { native: enabled ? { values: ["low", "high", "max"], default: "high" } : { values: ["regular", "intensive.v2"], default: "regular" } },
+    logical_models: [{ ...unified.logical_models[0], ultra_enabled: enabled }],
+  };
+  const writes: unknown[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (_path: string, options?: RequestInit) => {
+    if (options?.method === "PATCH") writes.push(JSON.parse(String(options.body)));
+    return response(data);
+  }));
+  const user = userEvent.setup();
+  render(<ModelRoutingPage section="models"/>);
+  const table = within(await screen.findByRole("table", { name: "逻辑模型" }));
+  expect(Boolean(table.queryByText("Ultra"))).toBe(enabled);
+  await user.click(table.getByRole("button", { name: "编辑" }));
+  const dialog = within(screen.getByRole("dialog"));
+  const control = dialog.getByRole("checkbox", { name: "启用 Ultra" });
+  expect(control.getAttribute("aria-checked")).toBe(String(enabled));
+  await user.click(control);
+  await user.click(dialog.getByRole("button", { name: "确认" }));
+  await waitFor(() => expect(writes).toHaveLength(1));
+  expect(writes[0]).toMatchObject({ revision: 2, ultra_enabled: !enabled });
+  expect(writes[0]).not.toHaveProperty("default_effort");
+});
+
+it.each([{}, { native: { values: ["high"], default: "high", ultra_compatible: false } }])("does not let an incompatible model enable Ultra (%j)", async (profiles) => {
+  vi.stubGlobal("fetch", vi.fn(async () => response({ ...unified, ultra_configurable: true, profile_efforts: profiles })));
+  const user = userEvent.setup();
+  render(<ModelRoutingPage section="models"/>);
+  await user.click(within(await screen.findByRole("table", { name: "逻辑模型" })).getByRole("button", { name: "编辑" }));
+  const control = screen.getByRole("checkbox", { name: "启用 Ultra" });
+  expect(control.hasAttribute("disabled")).toBe(true);
 });

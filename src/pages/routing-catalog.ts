@@ -49,6 +49,7 @@ export type Model = RecordBase & {
   protocol?: string;
   inference_profile?: string | null;
   default_effort?: string;
+  ultra_enabled?: boolean;
   default_binding_id?: string | null;
 };
 export type InferenceProfile = { id: string; protocol: string; context_window: number | null; max_tokens: number | null; supports_vision: boolean };
@@ -108,8 +109,10 @@ export type Catalog = {
   inference_profiles?: InferenceProfile[];
   capability_probes?: boolean;
   responses_output_options?: boolean;
+  ultra_configurable?: boolean;
   effort_presets?: Record<string, string[]>;
-  profile_efforts?: Record<string, { values: string[]; default: string | null }>;
+  work_effort_presets?: Record<string, string[]>;
+  profile_efforts?: Record<string, { values: string[]; default: string | null; ultra_compatible?: boolean }>;
 };
 
 // Only an absent extension selects the standalone managed-models interface.

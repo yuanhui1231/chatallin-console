@@ -150,6 +150,7 @@ export function ModelCapabilities({ selection, batchId, named, effort, testing }
         {allowed.some((flag) => flags.includes(flag)) && <span>· {allowed.filter((flag) => flags.includes(flag)).map((flag) => labels[flag]).join(" · ")}</span>}
         {selectedCount > 0 && <span>· 高级 {selectedCount}/{advanced.length}</span>}
         {effort.summary && <span>· 思考 {effort.summary}</span>}
+        {effort.ultra && <span>· Ultra</span>}
         <ChevronDown size={13} className="group-open:rotate-180" aria-hidden />
       </summary>
       <div className="rounded-lg bg-secondary-fill p-2">{controls}</div>

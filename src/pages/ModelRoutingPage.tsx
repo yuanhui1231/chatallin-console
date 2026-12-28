@@ -329,10 +329,14 @@ function ModelSetup({ data, initialKey, candidates, busy, setBusy, onClose, onSa
   const [picking, setPicking] = useState(false);
   const matches = (ids.length ? ids : [""]).map((id) => ({ id, ...modelProtocol(data, key, id, protocol) }));
   const probe = useCapabilityProbes(data, key, matches, false, picking || busy);
-  const rows = matches.map(({ id, ...match }) => ({
-    id, name: names.get(id) ?? id, ...match, effort: effortFor(key, match.profile?.id, [id]),
-    capabilities: capabilitiesFor(id, match.profile, probe.get(id, match.profile)),
-  }));
+  const rows = matches.map(({ id, ...match }) => {
+    const capabilities = capabilitiesFor(id, match.profile, probe.get(id, match.profile));
+    const streamingTools = bindNow && capabilities.flags.includes("streaming") && capabilities.flags.includes("tools");
+    return {
+      id, name: names.get(id) ?? id, ...match, capabilities,
+      effort: effortFor(key, match.profile?.id, [id], undefined, { streamingTools }),
+    };
+  });
   const selected = rows[0].profile;
   const notStreaming = rows.filter((row) => !row.capabilities.flags.includes("streaming")).length;
 
@@ -377,6 +381,7 @@ function ModelSetup({ data, initialKey, candidates, busy, setBusy, onClose, onSa
             name: row.name.trim(),
             inference_profile: row.profile?.id,
             default_effort: row.effort.changed,
+            ultra_enabled: row.effort.ultra,
             multiplier: multiplier && (data.pricing_available || multiplier !== "1") ? multiplier : undefined,
             first_binding: bindNow ? {
               key_id: key, upstream_model_id: id, display_name: id, capabilities: row.capabilities.flags,
@@ -925,6 +930,8 @@ export function ModelRoutingPage({ section = "keys", onSectionChange, onLegacy, 
           body.default_effort = value("default_effort");
           if (resource === "bindings") body.model_revision = data?.logical_models.find((m) => m.id === value("logical_model_id"))?.revision;
         }
+        if (resource === "models" && data?.ultra_configurable && values.has("ultra_enabled"))
+          body.ultra_enabled = value("ultra_enabled") === "true";
         if (resource !== "bindings") body.name = value("name").trim();
         if (resource === "models" && item && value("default_binding_id"))
           body.default_binding_id = value("default_binding_id") === "__auto" ? null : value("default_binding_id");

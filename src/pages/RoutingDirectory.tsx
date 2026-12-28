@@ -291,6 +291,7 @@ export function ModelDirectory({ data, actions, statusLabels, displayAction }: D
               cell: (row) => (
                 <>
                   <State enabled={row.enabled} />
+                  {row.ultra_enabled && <Badge variant="info">Ultra</Badge>}
                   {!row.published && <small>未发布</small>}
                 </>
               ),
