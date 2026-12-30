@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import {
+  Presentation,
   Contact,
   KeySquare,
   ScrollText,
@@ -25,6 +26,7 @@ import {
 } from "lucide-react";
 
 export const pages = {
+  "presentation-templates": { label: "PPT 模板与案例", icon: Presentation, keywords: ["模板库", "演示文稿", "幻灯片", "PowerPoint", "上架"] },
   groups: { label: "用户分组", icon: UsersRound, keywords: ["成员", "批量"] },
   roles: { label: "角色与权限", icon: ShieldCheck, keywords: ["授权", "权限", "管理员"] },
   providers: { label: "供应商", icon: Server, keywords: ["渠道", "连接", "服务地址"] },
@@ -61,7 +63,7 @@ export const navSections: { title: string; icon: typeof Users; items: Page[] }[]
   { title: "用量与费用", icon: ChartColumn, items: ["usage", "user-usage", "model-usage", "key-usage", "expenses"] },
   { title: "额度管理", icon: Wallet, items: ["quotas", "policies"] },
   { title: "运行监控", icon: Activity, items: ["status", "requests", "unknown"] },
-  { title: "系统管理", icon: Settings2, items: ["logs", "settings"] },
+  { title: "系统管理", icon: Settings2, items: ["presentation-templates", "logs", "settings"] },
 ];
 export const navLabel = (id: Page) =>
   id === "users" ? "用户列表" : id === "models" ? "模型列表" : id === "usage" ? "用量概览" : pages[id].label;

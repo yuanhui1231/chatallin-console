@@ -1,3 +1,4 @@
+import { PresentationCatalog } from "./pages/PresentationCatalog";
 import {ManagementPage, RecordPage} from "./pages/ManagementPage";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { LoaderCircle, Plus, ShieldCheck } from "lucide-react";
@@ -556,7 +557,7 @@ export default function App() {
         expandedMenu={!!setup}
         routed={personal ? !!catalog : catalog !== null}
         canManage={canManage}
-        refresh={personal || (routingSection && !managed) ? undefined : load}
+        refresh={personal || page === "presentation-templates" || (routingSection && !managed) ? undefined : load}
         refreshing={refreshing}
         dialogOpen={dialogOpen}
         logout={logout}
@@ -567,7 +568,7 @@ export default function App() {
             {logoutError}
           </Banner>
         )}
-        {!personal && data.errors.length > 0 && (
+        {!personal && page !== "presentation-templates" && data.errors.length > 0 && (
           <Banner
             variant="danger"
             className="mb-4"
@@ -582,6 +583,8 @@ export default function App() {
         )}
         {personal ? (
           <WorkbenchModels key={user.id} onExpired={expireSession} />
+        ) : page === "presentation-templates" ? (
+          <PresentationCatalog key={user.id} user={user.id} onExpired={expireSession} />
         ) : page === "dashboard" ? (
           <Dashboard
             data={data}

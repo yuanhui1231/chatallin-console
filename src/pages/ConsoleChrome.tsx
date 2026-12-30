@@ -109,7 +109,7 @@ export function ConsoleChrome({
     if (activeGroup) setOpened((old) => (old.includes(activeGroup) ? old : [...old, activeGroup]));
   }, [page, activeGroup]);
   const models: Page[] = routed ? ["models", "keys", "status", "migration"] : ["models"];
-  const organization: Page[] = routed ? ["usage", "billing", "users"] : ["usage", "users"];
+  const organization: Page[] = routed ? ["usage", "billing", "users", "presentation-templates"] : ["usage", "users", "presentation-templates"];
   function item(id: Page) {
     const { label, icon: Icon } = pages[id];
     return (

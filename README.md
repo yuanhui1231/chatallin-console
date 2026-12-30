@@ -163,3 +163,11 @@ Gateway 和相关模型进程，由部署管理员通过路由扩展的维护 CL
 仪表板的七日用量图、用量页的统计范围提示、API Key 并发占用、模型路由数字字段和错误反馈使用[共享 UI 组件](src/components/ui/README.md)。并发占用条的颜色只作提示，不改变服务端限制。
 
 公开源码和生产构建使用系统字体回退，不分发本地字体文件或原版控制台资源。
+
+## PPT 模板与案例
+
+管理员从系统管理进入「PPT 模板与案例」，也可以访问 `#presentation-templates`。新增时先保存草稿，核对纯模板、完整案例与封面后再上架。网页与桌面端的资料库会在下次读取时看到新版本。编辑、整套替换、补换案例或封面、版本回滚都会产生新草稿。归档可以撤销。
+
+生产环境参考 [Nginx 配置](scripts/presentation-templates.nginx.inc)，将 `/api/codex-agent/v1/library/presentation-templates` 及其子路径同源转给 Work Worker，移除 `/api/codex-agent` 前缀，保留原始 Origin、Cookie、CSRF、X-Expected-User-Id 和 X-ChatAllIn-Template-Admin，禁用缓存和自动重试。上传配置沿用 Work 的模板代理规则。其余 `/api` 仍指向 Gateway。两个服务须同时包含管理目录支持，且与工作台共用租户和会话。Worker 的 `CHATALLIN_TEMPLATE_ADMIN_ORIGIN` 填后台精确来源，如 `http://127.0.0.1:5178`。来源相同时可以留空。
+
+本地 Vite 使用 `CHATALLIN_WORK_TARGET` 指向不带路径的 Worker 地址，默认 `http://127.0.0.1:8194`。使用默认开发端口时，配置管理来源为 `http://127.0.0.1:5176`。模型路由和登录仍使用 `DEERFLOW_PROXY_TARGET`。仅部署静态页面不能更新后端或代理。
